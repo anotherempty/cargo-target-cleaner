@@ -2,8 +2,8 @@ use std::path::Path;
 
 use super::filesystem::FilesystemId;
 use super::registry::Registry;
-use super::{ByteLimit, Cleanup, Invocation, PolicyError, Threshold, Workspace};
-use crate::error::{CargoOperation, Error, FileOperation};
+use super::{ByteLimit, CleanTarget, Cleanup, PolicyError, Threshold, Workspace};
+use crate::error::{Error, FileOperation};
 use serde::Deserialize;
 
 pub(super) struct FreeSpacePolicy {
@@ -26,7 +26,6 @@ impl FreeSpacePolicy {
     pub(super) fn apply(
         &self,
         cleanup: &Cleanup,
-        invocation: &Invocation<'_>,
         workspace: &Workspace,
         target: &Path,
     ) -> Result<Option<Registry>, Error> {
@@ -52,27 +51,10 @@ impl FreeSpacePolicy {
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: free space is below minimum; selecting a target to clean");
         match &registry {
-            None => cleanup.clean(invocation.command(CargoOperation::Clean), target)?,
+            None => cleanup.clean_current(workspace, target)?,
             Some(registry) => {
                 if let Some(project) = registry.heaviest(filesystem) {
-                    let command = if project.is_current(&workspace.workspace_root, target)? {
-                        invocation.command(CargoOperation::Clean)
-                    } else {
-                        project.clean_command()
-                    };
-                    let cleanup = cleanup.clean(command, project.target());
-                    // Restore symlink destinations even after partial or timed-out cleanup.
-                    let restoration = std::fs::create_dir_all(project.target()).map_err(|source| {
-                        Error::file(FileOperation::Create, project.target(), source)
-                    });
-                    match (cleanup, restoration) {
-                        (Err(cleanup), Err(restoration)) => {
-                            tracing::warn!("cargo-target-cleaner: {restoration}");
-                            return Err(cleanup);
-                        }
-                        (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
-                        (Ok(()), Ok(())) => {}
-                    }
+                    cleanup.clean_project(project, filesystem, CleanTarget::Tagged)?;
                 }
             }
         }

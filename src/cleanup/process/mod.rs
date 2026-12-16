@@ -3,7 +3,8 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::{Read, Seek};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -12,7 +13,7 @@ use unix::Group;
 use windows::Group;
 
 use super::supervisor::Cancellation;
-use crate::error::Error;
+use crate::error::{CargoOperation, Error};
 
 pub(super) struct ProcessTree {
     child: Child,
@@ -29,8 +30,39 @@ impl ProcessTree {
         Ok(Self { child, group })
     }
 
+    pub(super) fn metadata(
+        mut command: Command,
+        timeout: Duration,
+        cancellation: &Cancellation,
+    ) -> Result<Output, Error> {
+        cancellation.check()?;
+        // A pipe can fill while polling the process group, or remain open in
+        // a shim descendant. Read anonymous files only after the group exits.
+        let mut stdout = tempfile::tempfile().map_err(Error::MetadataOutput)?;
+        let mut stderr = tempfile::tempfile().map_err(Error::MetadataOutput)?;
+        command
+            .stdout(stdout.try_clone().map_err(Error::MetadataOutput)?)
+            .stderr(stderr.try_clone().map_err(Error::MetadataOutput)?);
+        let status = Self::spawn(command)?.wait(CargoOperation::Metadata, timeout, cancellation)?;
+        let mut output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let (file, buffer) = if status.success() {
+            (&mut stdout, &mut output.stdout)
+        } else {
+            (&mut stderr, &mut output.stderr)
+        };
+        file.rewind()
+            .and_then(|()| file.read_to_end(buffer))
+            .map_err(Error::MetadataOutput)?;
+        Ok(output)
+    }
+
     pub(super) fn wait(
         mut self,
+        operation: CargoOperation,
         timeout: Duration,
         cancellation: &Cancellation,
     ) -> Result<ExitStatus, Error> {
@@ -42,11 +74,11 @@ impl ProcessTree {
             match self.child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {}
-                Err(error) => break Err(Error::CleanWait(error)),
+                Err(source) => break Err(Error::CargoWait { operation, source }),
             }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                break Err(Error::CleanTimeout(timeout));
+                break Err(Error::CargoTimeout { operation, timeout });
             }
             std::thread::sleep(remaining.min(Self::POLL_INTERVAL));
         };
@@ -166,10 +198,30 @@ mod tests {
         let tree = fixture.spawn(true);
         let leader = libc::pid_t::try_from(tree.child.id()).unwrap();
         let descendant = fixture.descendant();
-        let result = tree.wait(TEST_TIMEOUT, &Cancellation::default());
-        assert!(matches!(result, Err(Error::CleanTimeout(timeout)) if timeout == TEST_TIMEOUT));
+        let result = tree.wait(
+            CargoOperation::Clean,
+            TEST_TIMEOUT,
+            &Cancellation::default(),
+        );
+        assert!(
+            matches!(result, Err(Error::CargoTimeout { operation: CargoOperation::Clean, timeout }) if timeout == TEST_TIMEOUT)
+        );
         Fixture::assert_gone(leader);
         Fixture::assert_gone(descendant);
+    }
+
+    #[test]
+    fn metadata_timeout_reports_the_operation() {
+        let mut command = Command::new("sleep");
+        command.arg(CHILD_SLEEP_SECONDS);
+        let result = ProcessTree::metadata(command, TEST_TIMEOUT, &Cancellation::default());
+        assert!(matches!(
+            result,
+            Err(Error::CargoTimeout {
+                operation: CargoOperation::Metadata,
+                timeout: TEST_TIMEOUT,
+            })
+        ));
     }
 
     #[test]
@@ -178,9 +230,13 @@ mod tests {
         let tree = fixture.spawn(false);
         let descendant = fixture.descendant();
         assert!(
-            tree.wait(READY_TIMEOUT, &Cancellation::default())
-                .unwrap()
-                .success()
+            tree.wait(
+                CargoOperation::Clean,
+                READY_TIMEOUT,
+                &Cancellation::default()
+            )
+            .unwrap()
+            .success()
         );
         Fixture::assert_gone(descendant);
     }
@@ -194,7 +250,11 @@ mod tests {
                 .arg(exit_code.to_string());
             let status = ProcessTree::spawn(command)
                 .unwrap()
-                .wait(READY_TIMEOUT, &Cancellation::default())
+                .wait(
+                    CargoOperation::Clean,
+                    READY_TIMEOUT,
+                    &Cancellation::default(),
+                )
                 .unwrap();
             assert_eq!(status.code(), Some(exit_code));
         }

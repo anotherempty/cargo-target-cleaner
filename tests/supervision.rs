@@ -2,6 +2,7 @@
 #[cfg(unix)]
 mod tests {
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -33,6 +34,11 @@ mod tests {
                 fs::create_dir(root.join(name)).unwrap();
             }
             symlink(root.join("artifacts"), root.join("target")).unwrap();
+            fs::write(
+                root.join("artifacts/CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
             fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
             fs::write(
                 root.join("home/.cargo-target-cleaner.toml"),
@@ -43,17 +49,21 @@ mod tests {
                 root.join("bin/cargo"),
                 r#"#!/bin/sh
 case "$1" in
-metadata) printf '%s' "$METADATA";;
-clean)
-  sleep 30 &
-  echo $! > "$ROOT/descendant"
-  echo $$ > "$ROOT/leader"
-  echo "$PPID" > "$ROOT/worker"
-  rm -rf "$ROOT/artifacts"
-  touch "$ROOT/ready"
-  wait;;
+metadata)
+  if [ -z "$BLOCK_REVALIDATION" ] || [ ! -f "$ROOT/preview" ]; then
+    touch "$ROOT/preview"
+    printf '%s' "$METADATA"
+    exit 0
+  fi;;
+clean) rm -rf "$ROOT/artifacts";;
 *) touch "$ROOT/forwarded"; exit 37;;
 esac
+sleep 30 &
+echo $! > "$ROOT/descendant"
+echo $$ > "$ROOT/leader"
+echo "$PPID" > "$ROOT/worker"
+touch "$ROOT/ready"
+wait
 "#,
             )
             .unwrap();
@@ -70,12 +80,16 @@ esac
         }
 
         fn command(&self) -> Command {
+            self.command_with(&["exec", "--", "build"])
+        }
+
+        fn command_with(&self, args: &[&str]) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
             let mut paths = vec![self.root().join("bin")];
             paths.extend(std::env::split_paths(
                 &std::env::var_os("PATH").unwrap_or_default(),
             ));
-            command.args(["exec", "--", "build"])
+            command.args(args)
                 .current_dir(self.root())
                 .env("HOME", self.root().join("home"))
                 .env("ROOT", self.root())
@@ -154,6 +168,36 @@ esac
                     std::thread::sleep(POLL_INTERVAL);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn manual_cleanup_cancels_the_worker_when_the_prompting_process_dies() {
+        for block_revalidation in [false, true] {
+            let fixture = Fixture::new();
+            fs::write(fixture.root().join("artifacts/marker"), "built").unwrap();
+            let mut parent = fixture
+                .command_with(&["clean", "current"])
+                .env(
+                    "BLOCK_REVALIDATION",
+                    if block_revalidation { "yes" } else { "" },
+                )
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            parent.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            fixture.ready(&mut parent);
+            parent.kill().unwrap();
+            parent.wait().unwrap();
+            fixture.wait_for_release();
+            fixture.assert_gone("leader");
+            fixture.assert_gone("descendant");
+            assert!(fixture.root().join("target").is_dir());
+            assert_eq!(
+                fixture.root().join("artifacts/marker").exists(),
+                block_revalidation
+            );
+            fixture.reap_worker();
         }
     }
 

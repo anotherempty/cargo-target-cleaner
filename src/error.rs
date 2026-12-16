@@ -15,6 +15,14 @@ pub enum Error {
     CurrentDirectory(#[source] io::Error),
     #[error("failed to write output: {0}")]
     Output(#[source] io::Error),
+    #[error("failed to read selection: {0}")]
+    Input(#[source] io::Error),
+    #[error("enter target numbers from 1 to {count}, separated by commas or spaces")]
+    InvalidSelection { count: usize },
+    #[error("another cleanup is running, try again after it finishes")]
+    CleanupBusy,
+    #[error("failed to transfer the confirmed selection: {0}")]
+    SelectionTransfer(#[source] serde_json::Error),
     #[error("failed to write help: {0}")]
     Help(#[source] io::Error),
     #[error("failed to execute cargo: {0}")]
@@ -34,10 +42,26 @@ pub enum Error {
     ProcessSupervision(#[source] io::Error),
     #[error("cargo clean failed ({0})")]
     CleanFailed(ExitStatus),
-    #[error("cargo clean exceeded its timeout of {0:?} and was terminated")]
-    CleanTimeout(std::time::Duration),
-    #[error("failed to wait for cargo clean: {0}")]
-    CleanWait(#[source] io::Error),
+    #[error("skipping cleanup because the registered workspace or target changed for {}", .0.display())]
+    RegistrationChanged(PathBuf),
+    #[error("refusing to clean an untagged target containing project files at {}", .0.display())]
+    ProjectInTarget(PathBuf),
+    #[error("missing or invalid CACHEDIR.TAG in {}", .0.display())]
+    InvalidCacheTag(PathBuf),
+    #[error("cannot safely use {} as a literal Cargo build directory", .0.display())]
+    InvalidBuildDirectory(PathBuf),
+    #[error("cargo {operation} exceeded its timeout of {timeout:?} and was terminated")]
+    CargoTimeout {
+        operation: CargoOperation,
+        timeout: std::time::Duration,
+    },
+    #[error("failed to wait for cargo {operation}: {source}")]
+    CargoWait {
+        operation: CargoOperation,
+        source: io::Error,
+    },
+    #[error("failed to capture cargo metadata output: {0}")]
+    MetadataOutput(#[source] io::Error),
     #[error("cargo metadata failed ({status}): {}", String::from_utf8_lossy(stderr).trim())]
     MetadataFailed { status: ExitStatus, stderr: Vec<u8> },
     #[error("parse cargo metadata: {0}")]
@@ -57,6 +81,8 @@ pub enum Error {
         path: PathBuf,
         source: toml::de::Error,
     },
+    #[error("cannot register a non-UTF-8 path in TOML: {}", .0.display())]
+    RegistryPathEncoding(PathBuf),
     #[error("serialize project registry {}: {source}", path.display())]
     RegistryWrite {
         path: PathBuf,

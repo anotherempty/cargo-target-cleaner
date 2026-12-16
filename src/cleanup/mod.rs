@@ -1,8 +1,10 @@
 mod filesystem;
 mod free_space;
 mod lock;
+mod manual;
 mod process;
 mod registry;
+mod scan;
 mod supervisor;
 
 use std::ffi::{OsStr, OsString};
@@ -16,21 +18,30 @@ use std::time::{Duration, Instant};
 use process::ProcessTree;
 use supervisor::{Cancellation, Supervisor};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CargoOperation, Error, FileOperation};
 use free_space::{FreeSpaceConfig, FreeSpacePolicy};
 use lock::CleanupLock;
+pub(crate) use manual::{CleanMode, Manual, PathOptions};
 use registry::Project;
+pub(crate) use scan::Scan;
 
 const STATE_DIRECTORY_NAME: &str = ".cargo-target-cleaner";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum CleanTarget {
+    Tagged,
+    UntaggedWorkspace,
+}
 
 pub struct Cleanup {
     cancellation: Cancellation,
 }
 
 impl Cleanup {
-    const CLEAN_TIMEOUT: Duration = Duration::from_secs(600);
+    const CARGO_TIMEOUT: Duration = Duration::from_secs(600);
+    const BUILD_DIRECTORY_ENV: &str = "CARGO_BUILD_BUILD_DIR";
 
     pub fn before_command(args: &[OsString]) -> Result<(), Error> {
         if Invocation::parse(args).is_none() {
@@ -61,44 +72,108 @@ impl Cleanup {
         let _guard = tracing::subscriber::set_default(crate::diagnostics::Diagnostics::subscriber(
             settings.verbose,
         ));
-        let Some(_cleanup_lock) = CleanupLock::try_acquire()? else {
+        let Some(cleanup_lock) = CleanupLock::try_acquire()? else {
             tracing::info!("cargo-target-cleaner: another cleanup is running; skipping cleanup");
             return Ok(());
         };
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: resolving Cargo workspace for cleanup checks");
         self.cancellation.check()?;
-        let workspace = invocation.workspace()?;
+        let workspace = invocation.workspace(Some(&self.cancellation))?;
         self.cancellation.check()?;
         let target_override = invocation.target.as_ref().map(|path| cwd.join(path));
         let target = target_override
             .as_deref()
             .unwrap_or(&workspace.target_directory);
         let registry = match &settings.min_free {
-            Some(policy) => policy.apply(self, &invocation, &workspace, target)?,
+            Some(policy) => policy.apply(self, &workspace, target)?,
             None => None,
         };
         if let Some(limit) = settings.max_target
             && Self::directory_exceeds(target, limit)?
         {
-            self.clean(invocation.command(CargoOperation::Clean), target)?;
+            self.clean_current(&workspace, target)?;
         }
         self.cancellation.check()?;
         if let Some(registry) = registry {
-            registry.persist()?;
+            registry.persist(&cleanup_lock)?;
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: cleanup checks complete; forwarding Cargo command");
         Ok(())
     }
 
-    fn clean(&self, mut command: Command, target: &Path) -> Result<(), Error> {
+    fn clean_current(&self, workspace: &Workspace, target: &Path) -> Result<(), Error> {
+        if let Some(project) = Project::resolve(&workspace.workspace_root, target)? {
+            let filesystem = filesystem::FilesystemId::resolve(project.target())?;
+            self.clean_project(&project, filesystem, CleanTarget::Tagged)?;
+        }
+        Ok(())
+    }
+
+    fn clean_project(
+        &self,
+        project: &Project,
+        filesystem: filesystem::FilesystemId,
+        mode: CleanTarget,
+    ) -> Result<(), Error> {
         self.cancellation.check()?;
+        // Never run Cargo from a discovered workspace or pass its manifest.
+        // The lock has already established the cleaner's private state directory.
+        const MANIFEST: &str = "[workspace]\nresolver = \"2\"\n";
+        let directory = registry::Registry::directory()?;
+        let isolated = tempfile::tempdir_in(&directory)
+            .map_err(|source| Error::file(FileOperation::Create, &directory, source))?;
+        let manifest = isolated.path().join(Project::MANIFEST_FILE_NAME);
+        fs::write(&manifest, MANIFEST)
+            .map_err(|source| Error::file(FileOperation::Write, &manifest, source))?;
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(isolated.path())
+            .arg(CargoOperation::Clean.argument());
+
+        // Recheck the confirmed mode, identity and tag immediately before use.
+        let tag = project.validate_cleanup(filesystem, mode, &self.cancellation)?;
+        let cleanup = self.clean(command, project.target(), mode);
+        // Registered paths can be symlink destinations, even after a failed clean.
+        let restoration = project.restore_target(tag.as_deref(), cleanup.is_ok());
+        match (cleanup, restoration) {
+            (Err(cleanup), Err(restoration)) => {
+                tracing::warn!("cargo-target-cleaner: {restoration}");
+                Err(cleanup)
+            }
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    fn clean(&self, mut command: Command, target: &Path, mode: CleanTarget) -> Result<(), Error> {
+        self.cancellation.check()?;
+        // Cargo cleans both directories and expands templates in build-dir.
+        // Only pass a path that Cargo can interpret literally.
+        target
+            .to_str()
+            .filter(|path| target.is_absolute() && !path.contains(['{', '}']))
+            .ok_or_else(|| Error::InvalidBuildDirectory(target.to_owned()))?;
+        match mode {
+            CleanTarget::Tagged => {
+                command.arg("--target-dir").arg(target);
+            }
+            CleanTarget::UntaggedWorkspace => {
+                // Cargo requires a cache tag for an explicit target argument.
+                // Pin both directories for this confirmed workspace clean.
+                command.env("CARGO_TARGET_DIR", target);
+            }
+        }
+        command.env(Self::BUILD_DIRECTORY_ENV, target);
         let started = Instant::now();
         tracing::info!(
             "cargo-target-cleaner: running cargo clean ({})",
             target.display()
         );
-        command.arg("--target-dir").arg(target);
-        let status = ProcessTree::spawn(command)?.wait(Self::CLEAN_TIMEOUT, &self.cancellation)?;
+        let status = ProcessTree::spawn(command)?.wait(
+            CargoOperation::Clean,
+            Self::CARGO_TIMEOUT,
+            &self.cancellation,
+        )?;
         if !status.success() {
             return Err(Error::CleanFailed(status));
         }
@@ -292,6 +367,7 @@ pub(crate) enum PolicyError {
     TooLarge(Threshold),
 }
 
+#[derive(Default)]
 struct Invocation<'a> {
     toolchain: Option<&'a OsStr>,
     manifest: Option<&'a Path>,
@@ -301,14 +377,11 @@ struct Invocation<'a> {
 
 impl<'a> Invocation<'a> {
     const METADATA_FORMAT: &'static str = "--format-version=1";
+    const CONFIG: &'static str = "--config";
+    const INLINE_CONFIG: &'static str = "--config=";
 
     fn parse(args: &'a [OsString]) -> Option<Self> {
-        let mut result = Self {
-            toolchain: None,
-            manifest: None,
-            target: None,
-            shared: Vec::new(),
-        };
+        let mut result = Self::default();
         let mut args = args.iter().peekable();
         if args
             .peek()
@@ -329,7 +402,7 @@ impl<'a> Invocation<'a> {
                 result.manifest = Some(Path::new(value));
             } else if arg == "--target-dir" {
                 result.target = Some(Path::new(args.next()?));
-            } else if arg == "--config" || arg == "-Z" || arg == "--color" {
+            } else if arg == Self::CONFIG || arg == "-Z" || arg == "--color" {
                 result.shared.push(arg.as_os_str());
                 result.shared.push(args.next()?.as_os_str());
             } else if arg == "--locked" || arg == "--offline" || arg == "--frozen" {
@@ -345,7 +418,7 @@ impl<'a> Invocation<'a> {
                     // Cargo's unstable directory switch changes config resolution.
                     // Forward it untouched rather than clean the wrong workspace.
                     return None;
-                } else if text.starts_with("--config=")
+                } else if text.starts_with(Self::INLINE_CONFIG)
                     || text.starts_with("--color=")
                     || text.starts_with("-Z")
                 {
@@ -386,27 +459,28 @@ impl<'a> Invocation<'a> {
         found_command.then_some(result)
     }
 
-    fn command(&self, operation: CargoOperation) -> Command {
+    fn workspace(&self, cancellation: Option<&Cancellation>) -> Result<Workspace, Error> {
         let mut command = Command::new("cargo");
         if let Some(toolchain) = &self.toolchain {
             command.arg(toolchain);
         }
-        command.arg(operation.argument()).args(&self.shared);
+        command
+            .arg(CargoOperation::Metadata.argument())
+            .args(&self.shared);
         if let Some(manifest) = &self.manifest {
             command.arg("--manifest-path").arg(manifest);
         }
-        command
-    }
-
-    fn workspace(&self) -> Result<Workspace, Error> {
-        let output = self
-            .command(CargoOperation::Metadata)
-            .args([OsStr::new("--no-deps"), OsStr::new(Self::METADATA_FORMAT)])
-            .output()
-            .map_err(|source| Error::Execute {
+        command.args(["--no-deps", Self::METADATA_FORMAT]);
+        let output = match cancellation {
+            Some(cancellation) => {
+                ProcessTree::metadata(command, Cleanup::CARGO_TIMEOUT, cancellation)?
+            }
+            // Initial interactive preview runs in the foreground without a worker or lock.
+            None => command.output().map_err(|source| Error::Execute {
                 operation: CargoOperation::Metadata,
                 source,
-            })?;
+            })?,
+        };
         if !output.status.success() {
             return Err(Error::MetadataFailed {
                 status: output.status,

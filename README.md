@@ -3,6 +3,7 @@
 A Cargo wrapper that automatically frees disk space before build commands. It runs
 `cargo clean` when a target exceeds its size limit or free disk space falls below
 its minimum, then forwards your command to Cargo.
+You can also inspect and clean existing targets manually without shell integration.
 
 ## Setup
 
@@ -76,7 +77,7 @@ across_projects = true
 4. `verbose`: show cleanup progress and timings on stderr; defaults to `false`.
 
 Specify thresholds as positive whole numbers in GiB. Omit `[free_space]` to disable
-free-space cleanup and project registration. Existing config files are preserved during setup.
+free-space cleanup and automatic project registration. Existing config files are preserved during setup.
 
 For a project-specific size limit, add `.cargo-target-cleaner.toml` at the project root:
 
@@ -89,6 +90,84 @@ The nearest project configuration determines the size limit instead of the globa
 configuration; an empty file disables size-based cleanup. `verbose` inherits the
 global setting when omitted.
 `[free_space]` is global-only and cannot be set or disabled by a project config.
+
+## Manual cleanup
+
+1. Run `cargo-target-cleaner list` to see accessible registered targets, largest
+   first, with their workspace path and estimated size.
+   If no targets are registered, run `cargo-target-cleaner scan .` from your projects directory.
+   If a measurement fails, `list` shows any remaining targets and exits with a failure status.
+2. Run `cargo-target-cleaner clean` to choose targets. Use the arrow keys to move,
+   Space to toggle a target, Enter to review and Escape to cancel. In a small
+   terminal or with piped input, enter target numbers separated by commas or spaces.
+3. Check the full target paths and total size. Type `y` or `yes` to confirm.
+   Pressing Enter at the confirmation prompt or closing input cancels cleanup.
+   If you redirect stdout while entering your choices in a terminal, the target
+   tables appear on stderr alongside the prompts.
+
+Use `cargo-target-cleaner list -v` or `cargo-target-cleaner clean -v` to show
+the filesystem ID next to each path. The ID identifies the filesystem that
+stores the build artifacts, even when the workspace is on a different filesystem.
+
+You can skip the picker and go directly to confirmation with these commands.
+
+1. `cargo-target-cleaner clean largest` selects the largest registered target
+   across all filesystems.
+2. `cargo-target-cleaner clean all` selects every accessible registered target
+   across all filesystems.
+3. `cargo-target-cleaner clean current` asks Cargo for the current workspace's
+   target directory. It works from a member directory without a registry.
+
+If a workspace's default `target` directory lacks `CACHEDIR.TAG`, manual cleanup
+checks for Rust compiler metadata, Cargo fingerprints and a build lock file.
+It skips the target if it finds a `Cargo.toml` or `.git` entry anywhere inside it,
+including in generated output. The check does not follow symlinks.
+When those checks pass, the cleaner warns you before the usual confirmation prompt.
+**This deletes everything in all listed targets, including unrelated files.**
+The worker repeats the checks before deletion and writes a new cache tag only
+when it recreates the directory after a successful clean. A custom target always
+requires a valid cache tag. Invalid or symlinked tags block cleanup.
+
+Manual cleanup ignores automatic thresholds. Directories containing only Cargo's
+`CACHEDIR.TAG` count as empty. Empty targets remain visible in `list` and are
+skipped during cleanup. If you select a target and one of its subdirectories,
+the total and confirmation include only the parent. You can still select the
+subdirectory on its own. When cleaning from the registry, the cleaner also
+checks nested targets even if you selected only the parent. If a nested target
+fails inspection or revalidation, the cleaner skips its ancestors and continues
+with independent selections. **Each cleanup removes all build
+artifacts in the selected target, including artifacts shared by other projects.**
+The worker acquires the cleanup lock after confirmation and rechecks the paths.
+If measurement or inspection fails, the cleaner reports it and offers the
+remaining targets for confirmation. It cleans one target at a time and returns
+a failing exit status if any measurement, inspection or cleanup fails or the lock
+is busy. The reported sizes are file sizes, so the actual disk space recovered
+can differ.
+
+## Scan for existing projects
+
+Run `cargo-target-cleaner scan` to search from `/` on Unix, including mounted
+filesystems, or the current drive's root on Windows. To limit the search to a
+directory, run `cargo-target-cleaner scan /path/to/projects`.
+
+The scan updates `~/.cargo-target-cleaner/projects.toml` even if automatic
+registration is disabled. It merges discoveries with existing registrations,
+deduplicates shared targets, removes missing entries and reports totals.
+If cleanup is running when traversal finishes, the scan waits for cleanup to
+finish before saving results so that temporarily missing targets stay registered.
+It never runs Cargo or deletes build artifacts. **Newly registered targets with
+valid cache tags are eligible for future automatic cleanup when cross-project
+cleanup is enabled.**
+
+1. A project needs a package or workspace `Cargo.toml` and an existing build
+   directory containing `.rustc_info.json` or Cargo's `CACHEDIR.TAG`.
+2. The scanner checks `target` or a relative `build.target-dir` inside the project
+   specified in its own `.cargo/config` or `.cargo/config.toml`. Use the wrapper
+   to register external, symlinked or environment-configured targets.
+3. The scanner skips symlinks during traversal, recognized build directories,
+   Git metadata, Cargo registry and Git caches, and Unix `/dev`, `/proc` and `/sys`.
+   It counts errors in subdirectories and continues. An unreadable starting
+   directory or a registry failure makes the command fail.
 
 ## How it works
 
@@ -108,24 +187,39 @@ global setting when omitted.
    `~/.cargo-target-cleaner/projects.toml`, grouped by target filesystem. Projects are
    discovered as you use the wrapper, without scanning your disk. Each registry
    update refreshes filesystem identities, removes missing projects or targets,
-   and deduplicates shared target directories. The refreshed registry stays in memory
+   and deduplicates shared target directories. The registry stores canonical paths
+   and drops entries whose workspace or target now resolves elsewhere. The cleaner
+   checks both paths again before cleaning a registered target.
+   The refreshed registry stays in memory
    until both cleanup policies succeed, then is merged with concurrent registrations
    and saved atomically. Inaccessible registered projects are skipped with a warning
    and retained for a later attempt. Failed cleanup leaves the registry unchanged.
 3. The free-space policy runs first, then the target-size policy. Each policy cleans
-   at most one target directory. Cleanup removes **all Cargo artifacts in the selected target**,
-   including other profiles or projects sharing it. Source files remain intact.
-   Each `cargo clean` has a 10-minute timeout. Cleanup runs in a dedicated Unix
+   at most one target directory. Automatic cleanup requires a regular
+   `CACHEDIR.TAG` of at most 4 KiB with a valid signature. The cleaner skips targets
+   without a valid tag when choosing the largest target and verifies the tag again
+   before cleaning.
+   Cleanup removes **all Cargo artifacts in the selected target**, including other
+   profiles or projects sharing it.
+4. Each `cargo clean` runs in a temporary workspace under `~/.cargo-target-cleaner`
+   with its own manifest. This keeps scanned projects' Cargo settings and toolchain
+   files out of cleanup. Cargo still uses the caller's environment and global
+   settings. The cleaner pins both Cargo output directories to the selected target
+   so separate build directories stay intact. It skips paths containing braces or
+   invalid UTF-8 because Cargo cannot use them literally as build directories.
+   Each `cargo clean` and each `cargo metadata` call under the cleanup lock has
+   a 10-minute timeout. Cleanup runs in a dedicated Unix
    process group or Windows Job Object, including subprocesses launched by Cargo
    shims. On timeout or cancellation, the worker terminates that group and waits
    for it to stop. Any descendants left behind when a shim exits are also stopped.
    Partial deletions are not rolled back. Cross-project cleanup attempts to restore
    target symlink destinations after success, errors, timeouts, or cancellation.
    If process termination cannot be confirmed, the worker retains the lock and
-   does not return to forwarding. The timeout does not cover metadata, filesystem
-   scans, registry locking, or waiting for process termination. Unix subprocesses
-   that deliberately leave the cleanup process group are outside its supervision.
-4. The original command runs with its arguments and exit status preserved.
+   does not return to forwarding. The timeout excludes the initial `clean current`
+   preview, filesystem scans, registry locking and waiting for process termination.
+   Unix subprocesses that deliberately leave the cleanup process group are outside
+   its supervision.
+5. The original command runs with its arguments and exit status preserved.
    Configuration, measurement, registry, or cleanup errors are reported as warnings;
    the original Cargo command still runs.
 
@@ -154,7 +248,7 @@ On macOS or Windows, install the relevant shells and run
 Run unit and cleanup tests, formatting, and Clippy locally:
 
 ```sh
-cargo test --bin cargo-target-cleaner --test cleanup
+cargo test --bin cargo-target-cleaner --test cleanup --test manual --test scan --test supervision
 cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 ```

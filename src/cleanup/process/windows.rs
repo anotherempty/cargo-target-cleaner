@@ -149,7 +149,7 @@ mod tests {
     use super::*;
     use crate::cleanup::process::ProcessTree;
     use crate::cleanup::supervisor::Cancellation;
-    use crate::error::Error;
+    use crate::error::{CargoOperation, Error};
     use std::fs;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -188,8 +188,14 @@ mod tests {
         assert!(!handle.is_null());
         // SAFETY: OpenProcess returned an owned handle.
         let descendant = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let result = tree.wait(CLEAN_TIMEOUT, &Cancellation::default());
-        assert!(matches!(result, Err(Error::CleanTimeout(timeout)) if timeout == CLEAN_TIMEOUT));
+        let result = tree.wait(
+            CargoOperation::Clean,
+            CLEAN_TIMEOUT,
+            &Cancellation::default(),
+        );
+        assert!(
+            matches!(result, Err(Error::CargoTimeout { operation: CargoOperation::Clean, timeout }) if timeout == CLEAN_TIMEOUT)
+        );
         // SAFETY: the owned process handle stays valid; a zero timeout only polls.
         assert_eq!(
             unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },

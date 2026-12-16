@@ -12,7 +12,7 @@ pub(super) struct CleanupLock {
 impl CleanupLock {
     const FILE_NAME: &str = "cleanup.lock";
 
-    pub(super) fn try_acquire() -> Result<Option<Self>, Error> {
+    fn open() -> Result<(File, PathBuf), Error> {
         let home = std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .ok_or(Error::MissingCleanupHome)?;
@@ -27,10 +27,22 @@ impl CleanupLock {
             .truncate(false)
             .open(&path)
             .map_err(|source| Error::file(FileOperation::Create, &path, source))?;
+        Ok((file, path))
+    }
+
+    pub(super) fn try_acquire() -> Result<Option<Self>, Error> {
+        let (file, path) = Self::open()?;
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
             Err(source) => Err(Error::file(FileOperation::Lock, &path, source)),
         }
+    }
+
+    pub(super) fn acquire() -> Result<Self, Error> {
+        let (file, path) = Self::open()?;
+        fs2::FileExt::lock_exclusive(&file)
+            .map_err(|source| Error::file(FileOperation::Lock, &path, source))?;
+        Ok(Self { _file: file })
     }
 }
