@@ -12,6 +12,7 @@ resolver = "3"
 [workspace.dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 console = "0.16.6"
+same-file = "1"
 fs2 = "0.4.3"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +47,7 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+same-file.workspace = true
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -32,7 +32,7 @@ mod tests {
             fs::write(
                 root.join("cargo"),
                 format!(
-                    "#!/bin/sh\nprintf '%s\\0' \"$@\"\nprintf 'diagnostic' >&2\nexit {FORWARDED_EXIT_CODE}\n"
+                    "#!/bin/sh\ntest -f \"$HOME/.cargo-target-cleaner.log\" || exit 1\nprintf '%s\\0' \"$@\"\nprintf 'diagnostic' >&2\nexit {FORWARDED_EXIT_CODE}\n"
                 ),
             )?;
             fs::set_permissions(
@@ -47,6 +47,12 @@ mod tests {
         }
 
         fn command(&self, executable: &str) -> Result<Command, FixtureError> {
+            // The shim opens its log before forwarding. Clear the setup log
+            // so invoking the fake Cargo directly cannot pass the test.
+            let log = self.directory.path().join(".cargo-target-cleaner.log");
+            if log.try_exists()? {
+                fs::remove_file(log)?;
+            }
             let mut paths = vec![self.directory.path().to_owned()];
             paths.extend(std::env::split_paths(
                 &std::env::var_os("PATH").unwrap_or_default(),
@@ -181,16 +187,17 @@ mod tests {
                 let output = fixture
                     .command("tcsh")
                     .unwrap()
-                    .args(["-c", "echo $CLEANER_STARTUP_SOURCE; alias cargo"])
+                    .args(["-c", "echo $CLEANER_STARTUP_SOURCE; which cargo"])
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{output:?}");
                 let source = if has_tcshrc { "tcshrc" } else { "cshrc" };
-                let expected = if action == "init" {
-                    format!("{source}\ncargo-target-cleaner exec --\n")
+                let path = if action == "init" {
+                    home.join(".cargo-target-cleaner/bin/cargo")
                 } else {
-                    format!("{source}\n")
+                    home.join("cargo")
                 };
+                let expected = format!("{source}\n{}\n", path.display());
                 assert_eq!(output.stdout, expected.as_bytes());
                 assert!(output.stderr.is_empty(), "{output:?}");
                 assert_eq!(home.join(".tcshrc").exists(), has_tcshrc);

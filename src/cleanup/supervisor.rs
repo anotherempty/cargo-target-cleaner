@@ -31,7 +31,7 @@ impl Supervisor {
     }
 
     fn worker(name: &str) -> Result<Command, Error> {
-        let mut command = Command::new(std::env::current_exe().map_err(Error::Supervisor)?);
+        let mut command = crate::shim::CargoShim::worker()?;
         command.arg(name).stdin(Stdio::piped());
         // Keep the worker alive when the terminal or caller kills the wrapper.
         // It owns the cleanup lock and observes wrapper death through pipe EOF.

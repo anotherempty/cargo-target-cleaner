@@ -6,6 +6,7 @@ mod cleanup;
 mod diagnostics;
 mod error;
 mod shell;
+mod shim;
 
 fn main() -> std::process::ExitCode {
     app::App::run()

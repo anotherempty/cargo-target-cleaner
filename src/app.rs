@@ -1,12 +1,14 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::cleanup::{CleanMode, Manual, PathOptions};
 use crate::error::Error;
+use crate::shell::ShellKind;
+use crate::shim::CargoShim;
 
 #[derive(Parser)]
 #[command(
@@ -21,7 +23,15 @@ pub struct App {
 
 impl App {
     pub fn run() -> ExitCode {
-        let app = Self::parse();
+        let app = if CargoShim::invoked() {
+            Self {
+                command: Some(CliCommand::Exec {
+                    args: std::env::args_os().skip(1).collect(),
+                }),
+            }
+        } else {
+            Self::parse()
+        };
         let _guard = if app.command.is_some() {
             tracing::subscriber::set_default(crate::diagnostics::Diagnostics::subscriber(false))
         } else {
@@ -38,11 +48,8 @@ impl App {
 
     fn execute(self) -> Result<ExitCode, Error> {
         match self.command {
-            Some(CliCommand::Init { shell }) => {
-                crate::cleanup::Config::setup()?;
-                Self::print(&shell.integration().setup()?)
-            }
-            Some(CliCommand::Uninstall { shell }) => Self::print(&shell.integration().remove()?),
+            Some(CliCommand::Init { shell }) => Self::print(&ShellKind::setup(shell)?),
+            Some(CliCommand::Uninstall { shell }) => Self::print(&ShellKind::remove(shell)?),
             Some(CliCommand::List(paths)) => Manual::list(paths),
             Some(CliCommand::Clean { mode, paths }) => Manual::clean(mode, paths),
             Some(CliCommand::ManualWorker) => Manual::worker(),
@@ -79,16 +86,17 @@ impl App {
     }
 
     fn forward(args: &[OsString]) -> Result<ExitCode, Error> {
-        if let Err(error) = crate::cleanup::Cleanup::before_command(args) {
+        if !CargoShim::active()
+            && let Err(error) = crate::cleanup::Cleanup::before_command(args)
+        {
             tracing::warn!(
                 "cargo-target-cleaner: {error}; continuing with requested Cargo command"
             );
         }
-        let mut command = Command::new("cargo");
+        let mut command = CargoShim::cargo()?;
         command.args(args);
 
-        // Execute the PATH executable, never the shell function. Replacing this
-        // process preserves Cargo's signals, exit status, and standard streams.
+        // Replacing this process preserves Cargo's signals, status and streams.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -113,15 +121,16 @@ enum CliCommand {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
-    /// Install shell integration and create the global cleanup config if missing.
+    /// Install the Cargo shim and replace the selected shell's previous generated wrapper.
+    /// Defaults to the login shell.
     Init {
         #[arg(value_enum)]
-        shell: ShellKind,
+        shell: Option<ShellKind>,
     },
-    /// Remove shell integration from the shell configuration file.
+    /// Remove PATH setup for one shell or all configured shells and remove the last shim.
     Uninstall {
         #[arg(value_enum)]
-        shell: ShellKind,
+        shell: Option<ShellKind>,
     },
     /// Register existing Cargo build directories under a directory or the entire disk.
     Scan {
@@ -142,36 +151,4 @@ enum CliCommand {
         #[arg(last = true, value_name = "CARGO_ARGS")]
         args: Vec<OsString>,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ShellKind {
-    Xonsh,
-    Tcsh,
-    #[value(name = "powershell", alias = "pwsh")]
-    PowerShell,
-    Nu,
-    Ion,
-    Fish,
-    Elvish,
-    Cmd,
-    Bash,
-    Zsh,
-}
-
-impl ShellKind {
-    fn integration(&self) -> &dyn crate::shell::Shell {
-        match self {
-            Self::Cmd => &crate::shell::Cmd,
-            Self::Elvish => &crate::shell::Elvish,
-            Self::Fish => &crate::shell::Fish,
-            Self::Ion => &crate::shell::Ion,
-            Self::Nu => &crate::shell::Nu,
-            Self::PowerShell => &crate::shell::PowerShell,
-            Self::Tcsh => &crate::shell::Tcsh,
-            Self::Xonsh => &crate::shell::Xonsh,
-            Self::Bash => &crate::shell::Bash,
-            Self::Zsh => &crate::shell::Zsh,
-        }
-    }
 }

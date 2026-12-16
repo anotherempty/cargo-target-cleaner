@@ -20,39 +20,85 @@ Or use the shell installer:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/anotherempty/cargo-target-cleaner/releases/latest/download/cargo-target-cleaner-installer.sh | sh
 ```
 
-Ensure `$CARGO_HOME/bin` (normally `~/.cargo/bin`) is on `PATH`, then run:
+Ensure Cargo and `cargo-target-cleaner` are on `PATH`, then run
 
 ```sh
-cargo-target-cleaner init zsh
+cargo-target-cleaner init
 ```
 
-Replace `zsh` with the argument for your shell from the table below, then open a
-new session:
+Setup installs a `cargo` executable in `~/.cargo-target-cleaner/bin`, adds that
+directory to the front of your shell's `PATH` and creates the global cleanup
+config if missing. It leaves the original Cargo installation in place.
 
-| Shell | Argument | Integration file |
+If you used the previous shell integration, run `init` once for each shell
+you configured. It removes the generated Cargo function or alias and installs
+the PATH setup in the same step. It preserves customized wrappers and removes
+the old PowerShell helper only when the generated script is unchanged and
+the profile no longer references it.
+
+Start a new session. In Bash or Zsh, `command -v cargo` should show the shim.
+If an alias, shell function or toolchain manager takes precedence, remove the
+conflict or prepend the shim directory after the toolchain manager starts.
+
+### Scripts, IDEs and agents
+
+Any process that looks up `cargo` on the configured `PATH` uses the shim.
+Restart existing tools from the new session so they inherit the updated path.
+A noninteractive Bash process skips normal startup files. If a job or launcher
+sets its own environment, prepend the directory there. For example, in a Unix
+shell script after setup, use
+
+```sh
+export PATH="$HOME/.cargo-target-cleaner/bin:$PATH"
+cargo build
+```
+
+Tools that use an absolute Cargo path bypass `PATH` lookup. Configure those
+tools to run the shim directly and keep the original Cargo on `PATH`.
+The shim skips itself and runs the first executable Cargo on `PATH`, preserving
+rustup and mise proxy names. Cargo and its children inherit
+`CARGO_TARGET_CLEANER_ACTIVE=1`. If a child shell puts the shim back on
+`PATH`, the shim forwards nested Cargo commands without starting another
+cleanup pass.
+
+### Shell configuration
+
+`init` detects the login shell from `SHELL`. If unset, it defaults to Bash on
+Unix and PowerShell on Windows. To select a shell explicitly or configure
+additional shells, run `cargo-target-cleaner init zsh` with the appropriate
+argument from the table.
+
+| Shell | Argument | Files updated for PATH |
 | --- | --- | --- |
-| Bash | `bash` | `~/.bashrc` |
+| Bash | `bash` | `~/.bashrc` and the first existing file among `~/.bash_profile`, `~/.bash_login` and `~/.profile`, defaulting to `~/.profile` |
 | Cmd + Clink 1.6.11+ | `cmd` | `%CLINK_PROFILE%/cargo-target-cleaner.lua`, otherwise `%LOCALAPPDATA%/clink/cargo-target-cleaner.lua` |
 | Elvish 0.21+ | `elvish` | `<config>/elvish/rc.elv` |
 | Fish | `fish` | `<config>/fish/conf.d/cargo-target-cleaner.fish` |
 | Ion | `ion` | `<config>/ion/initrc` |
 | Nushell | `nu` | `<config>/nushell/config.nu` |
-| PowerShell 7.3+ | `powershell` | `$PROFILE.CurrentUserAllHosts` and adjacent `cargo-target-cleaner.ps1`, located using `pwsh` |
+| PowerShell 7.3+ | `powershell` | `$PROFILE.CurrentUserAllHosts`, located using `pwsh` |
 | Tcsh | `tcsh` | `~/.tcshrc`, or existing `~/.cshrc` if `.tcshrc` is absent |
 | Xonsh | `xonsh` | `~/.xonshrc` |
-| Zsh | `zsh` | `$ZDOTDIR/.zshrc`, otherwise `~/.zshrc` |
+| Zsh | `zsh` | `.zshenv` and `.zshrc` in `$ZDOTDIR` or your home directory |
 
 `<config>` uses `XDG_CONFIG_HOME` when set, otherwise `~/.config` on Unix or
 `%APPDATA%` on Windows. Nushell defaults to `~/Library/Application Support` on macOS.
-Bash login profiles must source `.bashrc`. Cmd integration applies to interactive
-commands, not batch scripts. On Windows, build from source and set `HOME` to your
-user directory; prebuilt Windows distributions are not yet provided.
+On Windows, build from source, set `HOME` to your user directory and install
+the cleaner on the same volume as `HOME` for the `cargo.exe` hard link.
+Clink updates interactive Cmd sessions. Batch jobs can inherit that environment.
 
-Setup preserves the rest of your shell configuration and creates the default global
-cleanup config if missing. Existing `cargo` functions or aliases may be replaced; remove conflicting
-aliases in Bash, Zsh, or PowerShell first. IDEs invoking Cargo directly are unaffected.
-To remove integration, run `cargo-target-cleaner uninstall <shell>` and open a new session.
-The binary and cleanup configs remain installed.
+Run `cargo-target-cleaner uninstall` to remove all configured PATH entries
+and the shim, then start a new session. To remove one shell's setup, pass
+its name, for example `cargo-target-cleaner uninstall bash`. The shim remains
+until the last shell is removed. Setup records the edited file paths in
+`~/.cargo-target-cleaner/shells.json`. Setup and uninstall share a lock at
+`~/.cargo-target-cleaner/setup.lock`. Uninstall keeps the cleaner binary,
+cleanup configuration and project registry.
+
+If you move or replace the cleaner binary, run `cargo-target-cleaner init`
+again to refresh the shim. A second link at `~/.cargo-target-cleaner/shim-owner`
+identifies the previous installation. Setup and uninstall refuse to replace or
+delete a different Cargo executable at the shim path.
 
 ## Configuration
 

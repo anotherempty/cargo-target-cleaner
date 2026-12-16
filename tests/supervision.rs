@@ -90,6 +90,7 @@ wait
                 &std::env::var_os("PATH").unwrap_or_default(),
             ));
             command.args(args)
+                .env_remove("CARGO_TARGET_CLEANER_ACTIVE")
                 .current_dir(self.root())
                 .env("HOME", self.root().join("home"))
                 .env("ROOT", self.root())

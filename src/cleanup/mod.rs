@@ -21,6 +21,7 @@ use supervisor::{Cancellation, Supervisor};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CargoOperation, Error, FileOperation};
+use crate::shim::CargoShim;
 use free_space::{FreeSpaceConfig, FreeSpacePolicy};
 use lock::CleanupLock;
 pub(crate) use manual::{CleanMode, Manual, PathOptions};
@@ -125,7 +126,7 @@ impl Cleanup {
         let manifest = isolated.path().join(Project::MANIFEST_FILE_NAME);
         fs::write(&manifest, MANIFEST)
             .map_err(|source| Error::file(FileOperation::Write, &manifest, source))?;
-        let mut command = Command::new("cargo");
+        let mut command = CargoShim::cargo()?;
         command
             .current_dir(isolated.path())
             .arg(CargoOperation::Clean.argument());
@@ -195,6 +196,13 @@ impl Config {
     const FILE_NAME: &str = ".cargo-target-cleaner.toml";
     // Keep 100 GiB available by default for Cargo builds and other applications.
     const DEFAULT_MIN_FREE_GIB: u64 = 100;
+
+    pub(crate) fn state_directory() -> Result<PathBuf, Error> {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(STATE_DIRECTORY_NAME))
+            .ok_or(Error::MissingHome)
+    }
 
     fn home_path() -> Option<PathBuf> {
         std::env::var_os("HOME")
@@ -460,7 +468,7 @@ impl<'a> Invocation<'a> {
     }
 
     fn workspace(&self, cancellation: Option<&Cancellation>) -> Result<Workspace, Error> {
-        let mut command = Command::new("cargo");
+        let mut command = CargoShim::cargo()?;
         if let Some(toolchain) = &self.toolchain {
             command.arg(toolchain);
         }

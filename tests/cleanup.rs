@@ -7,6 +7,7 @@ mod tests {
     use std::process::{Command, Output};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    const ACTIVE_ENV: &str = "CARGO_TARGET_CLEANER_ACTIVE";
     const METADATA_CALL_INDEX: usize = 0;
     const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
     const CLEAN_CALL_INDEX: usize = 1;
@@ -129,6 +130,7 @@ esac
             ));
             let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
             command
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--"])
                 .args(args)
                 .current_dir(self.root.join("member/src"))
@@ -710,6 +712,7 @@ esac
             }
             let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
             command
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--"])
                 .args(BUILD_ARGS)
                 .args(args)
@@ -789,6 +792,7 @@ esac
         fs::write(&marker, "old artifact").unwrap();
         fixture.global(LOW_DISK_CONFIG).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+            .env_remove(ACTIVE_ENV)
             .args(["exec", "--", "build", "--offline"])
             .current_dir(fixture.root.join("member/src"))
             .env("HOME", fixture.root.join("home"))
@@ -1292,6 +1296,7 @@ esac
             })
             .unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--", "build", "--offline"])
                 .current_dir(&fixture.root)
                 .env("HOME", old.root.join("home"))
@@ -1364,6 +1369,7 @@ esac
                 &selected
             };
             let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--", "build", "--offline"])
                 .current_dir(&building.root)
                 .env("HOME", selected.root.join("home"))
