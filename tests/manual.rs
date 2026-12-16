@@ -9,6 +9,8 @@ mod tests {
     const SMALL: &str = "light";
     const ARTIFACT: &str = "target/artifact";
     const TAG: &str = "target/CACHEDIR.TAG";
+    const NESTED_TAG: &str = "target/nested/CACHEDIR.TAG";
+    const NESTED_OUTPUT: &str = "target/nested/debug";
     const MEMBER_SOURCE: &str = "target/cli/src/lib.rs";
     const LARGE_BYTES: u64 = 8 * 1024 * 1024;
     const SMALL_BYTES: u64 = 1024;
@@ -470,8 +472,64 @@ mod tests {
     }
 
     #[test]
+    fn invalid_nested_target_blocks_its_parent_even_when_only_the_parent_is_selected() {
+        let fixture = Fixture::nested();
+        let root = fixture.home().join(SMALL);
+        fs::write(root.join(NESTED_TAG), "invalid").unwrap();
+        for (command, input) in [
+            (BIGGEST, CONFIRM),
+            (PICK, b"1\ny\n".as_slice()),
+            (ALL, CONFIRM),
+        ] {
+            let result = fixture.run(command, input);
+            assert!(!result.status.success(), "{result:?}");
+            let diagnostics = String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostics.contains("nested target"), "{diagnostics}");
+            assert!(!diagnostics.contains("[y/N]"));
+            assert!(root.join(ARTIFACT).is_file());
+            assert!(root.join(NESTED_OUTPUT).is_dir());
+        }
+    }
+
+    #[test]
+    fn nested_failure_before_or_after_confirmation_preserves_only_the_affected_tree() {
+        for after_preview in [false, true] {
+            let fixture = Fixture::nested();
+            let unrelated = fixture.project(LARGEST, LARGE_BYTES);
+            let scan = fixture.run(&["scan", LARGEST], b"");
+            assert!(scan.status.success(), "{scan:?}");
+            let root = fixture.home().join(SMALL);
+            let pending = after_preview.then(|| fixture.preview());
+            fs::remove_file(root.join(NESTED_TAG)).unwrap();
+            let result = match pending {
+                Some(child) => Fixture::answer(child, CONFIRM),
+                None => fixture.run(ALL, CONFIRM),
+            };
+            assert!(!result.status.success(), "{result:?}");
+            assert!(root.join(ARTIFACT).is_file());
+            assert!(root.join(NESTED_OUTPUT).is_dir());
+            assert!(!unrelated.exists());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 1, failed 1"));
+        }
+    }
+
+    #[test]
+    fn rebuilding_an_empty_nested_target_during_confirmation_blocks_its_parent() {
+        let fixture = Fixture::nested();
+        let root = fixture.home().join(SMALL);
+        let child = fixture.run(PICK, b"2\ny\n");
+        assert!(child.status.success(), "{child:?}");
+        assert!(!root.join(NESTED_OUTPUT).exists());
+        let pending = fixture.preview();
+        fixture.build(&root);
+        let result = Fixture::answer(pending, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(root.join(ARTIFACT).is_file());
+        assert!(root.join(NESTED_OUTPUT).is_dir());
+    }
+
+    #[test]
     fn nested_targets_count_once_and_can_be_selected_independently() {
-        const NESTED_OUTPUT: &str = "target/nested/debug";
         let fixture = Fixture::nested();
         let root = fixture.home().join(SMALL);
         assert!(root.join(NESTED_OUTPUT).is_dir());

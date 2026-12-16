@@ -131,7 +131,10 @@ Manual cleanup ignores automatic thresholds. Directories containing only Cargo's
 `CACHEDIR.TAG` count as empty. Empty targets remain visible in `list` and are
 skipped during cleanup. If you select a target and one of its subdirectories,
 the total and confirmation include only the parent. You can still select the
-subdirectory on its own. **Each cleanup removes all build
+subdirectory on its own. When cleaning from the registry, the cleaner also
+checks nested targets even if you selected only the parent. If a nested target
+fails inspection or revalidation, the cleaner skips its ancestors and continues
+with independent selections. **Each cleanup removes all build
 artifacts in the selected target, including artifacts shared by other projects.**
 The worker acquires the cleanup lock after confirmation and rechecks the paths.
 If measurement or inspection fails, the cleaner reports it and offers the

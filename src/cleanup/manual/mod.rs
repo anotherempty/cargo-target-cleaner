@@ -1,7 +1,8 @@
 mod menu;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use super::lock::CleanupLock;
 use super::registry::{Project, Registry};
 use super::supervisor::{Cancellation, Supervisor};
 use super::{CleanTarget, Cleanup, Invocation};
-use crate::error::{Error, FileOperation};
+use crate::error::Error;
 use menu::Menu;
 pub(crate) use menu::PathOptions;
 
@@ -34,21 +35,6 @@ struct Target {
 }
 
 impl Target {
-    // The cache tag alone is not a build artifact. Zero-byte files still count.
-    fn is_empty(&self) -> Result<bool, Error> {
-        let path = self.project.target();
-        let read_error = |source| Error::file(FileOperation::Read, path, source);
-        for entry in std::fs::read_dir(path).map_err(read_error)? {
-            let entry = entry.map_err(read_error)?;
-            if entry.file_name() != Project::CACHE_TAG
-                || !entry.file_type().map_err(read_error)?.is_file()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     fn current() -> Result<Option<Self>, Error> {
         let workspace = Invocation::default().workspace(None)?;
         let Some(project) =
@@ -66,6 +52,14 @@ impl Target {
             bytes,
             mode: CleanTarget::Tagged,
         }))
+    }
+
+    fn is_nested_in(&self, paths: &HashSet<&Path>) -> bool {
+        self.project
+            .target()
+            .ancestors()
+            .skip(1)
+            .any(|parent| paths.contains(parent))
     }
 
     fn revalidate(
@@ -100,71 +94,87 @@ enum Source {
 pub(crate) struct Manual {
     source: Source,
     targets: Vec<Target>,
-    failed_inspections: usize,
+    nested: Vec<Target>,
+    failed_inspections: Vec<PathBuf>,
 }
 
 impl Manual {
-    fn inspect_selected(&mut self) {
-        let cancellation = Cancellation::default();
+    fn nested_indices(&self, selected: &BTreeSet<usize>) -> HashSet<usize> {
+        let paths = selected
+            .iter()
+            .filter_map(|&index| self.targets.get(index))
+            .map(|target| target.project.target())
+            .collect();
         self.targets
-            .retain_mut(|target| match target.project.manual_mode(&cancellation) {
-                Ok(mode) => {
-                    target.mode = mode;
-                    true
-                }
-                Err(error) => {
-                    self.failed_inspections += 1;
-                    tracing::error!("Skipping {:?}: {error}", target.project.target());
-                    false
-                }
-            });
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| target.is_nested_in(&paths))
+            .map(|(index, _)| index)
+            .collect()
     }
 
-    // A target's measured size already includes every nested target. Only
-    // consider ancestors in this selection so a child can be cleaned alone.
-    fn nested_indices<'a>(targets: impl Iterator<Item = &'a Target> + Clone) -> HashSet<usize> {
-        let paths: HashSet<_> = targets
+    fn inspect_selected(&mut self, mut selected: BTreeSet<usize>) {
+        // A recursive clean also removes unselected descendants.
+        let nested = self.nested_indices(&selected);
+        let cancellation = Cancellation::default();
+        for (index, target) in self.targets.iter_mut().enumerate() {
+            if !selected.contains(&index) && !nested.contains(&index) {
+                continue;
+            }
+            match target.project.manual_mode(&cancellation) {
+                Ok(mode) => target.mode = mode,
+                Err(error) => {
+                    selected.remove(&index);
+                    self.failed_inspections
+                        .push(target.project.target().to_owned());
+                    tracing::error!("Skipping {:?}: {error}", target.project.target());
+                }
+            }
+        }
+
+        // Exclude every ancestor of a rejected target before collapsing the
+        // remaining selection. A valid sibling can still be cleaned on its own.
+        selected.retain(|&index| {
+            let Some(target) = self.targets.get(index) else {
+                return false;
+            };
+            let path = target.project.target();
+            if let Some(child) = self
+                .failed_inspections
+                .iter()
+                .find(|child| child.starts_with(path))
+            {
+                tracing::error!(
+                    "Skipping {path:?} because nested target {child:?} failed inspection"
+                );
+                return false;
+            }
+            true
+        });
+        let nested = self.nested_indices(&selected);
+        for (index, target) in std::mem::take(&mut self.targets).into_iter().enumerate() {
+            if nested.contains(&index) {
+                self.nested.push(target);
+            } else if selected.contains(&index) {
+                self.targets.push(target);
+            }
+        }
+    }
+
+    fn total_bytes<'a>(targets: impl Iterator<Item = &'a Target> + Clone) -> u64 {
+        let paths = targets
             .clone()
             .map(|target| target.project.target())
             .collect();
         targets
-            .enumerate()
-            .filter_map(|(index, target)| {
-                target
-                    .project
-                    .target()
-                    .ancestors()
-                    .skip(1)
-                    .any(|parent| paths.contains(parent))
-                    .then_some(index)
-            })
-            .collect()
-    }
-
-    fn total_bytes<'a>(targets: impl Iterator<Item = &'a Target> + Clone) -> u64 {
-        let nested = Self::nested_indices(targets.clone());
-        targets
-            .enumerate()
-            .filter(|(index, _)| !nested.contains(index))
-            .fold(0_u64, |sum, (_, target)| sum.saturating_add(target.bytes))
-    }
-
-    fn remove_nested(&mut self) {
-        let nested = Self::nested_indices(self.targets.iter());
-        if !nested.is_empty() {
-            self.targets = self
-                .targets
-                .drain(..)
-                .enumerate()
-                .filter_map(|(index, target)| (!nested.contains(&index)).then_some(target))
-                .collect();
-        }
+            .filter(|target| !target.is_nested_in(&paths))
+            .fold(0_u64, |sum, target| sum.saturating_add(target.bytes))
     }
 
     fn registered() -> Result<Self, Error> {
         let registry = Registry::load()?;
         let total = registry.len();
-        let mut failed_inspections = 0;
+        let mut failed_inspections = Vec::new();
         let mut targets = Vec::with_capacity(total);
         for (index, (filesystem, project)) in registry.into_projects().enumerate() {
             match Menu::measuring(project.workspace(), index + 1, total, || {
@@ -179,7 +189,7 @@ impl Manual {
                 Ok(None) => {}
                 Err(error @ Error::Output(_)) => return Err(error),
                 Err(error) => {
-                    failed_inspections += 1;
+                    failed_inspections.push(project.target().to_owned());
                     project.warn_inaccessible(&error);
                 }
             }
@@ -192,12 +202,13 @@ impl Manual {
         Ok(Self {
             source: Source::Registry,
             targets,
+            nested: Vec::new(),
             failed_inspections,
         })
     }
 
     fn status(&self) -> ExitCode {
-        if self.failed_inspections == 0 {
+        if self.failed_inspections.is_empty() {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -215,12 +226,13 @@ impl Manual {
             Some(CleanMode::Current) => Self {
                 source: Source::Current,
                 targets: Target::current()?.into_iter().collect(),
-                failed_inspections: 0,
+                nested: Vec::new(),
+                failed_inspections: Vec::new(),
             },
             _ => Self::registered()?,
         };
         if selection.targets.is_empty() {
-            if selection.failed_inspections != 0 {
+            if !selection.failed_inspections.is_empty() {
                 return Ok(ExitCode::FAILURE);
             }
             match selection.source {
@@ -233,38 +245,72 @@ impl Manual {
             if target.bytes != 0 {
                 return true;
             }
-            match target.is_empty() {
+            match target.project.is_empty() {
                 Ok(empty) => !empty,
                 Err(error) => {
-                    selection.failed_inspections += 1;
+                    selection
+                        .failed_inspections
+                        .push(target.project.target().to_owned());
                     target.project.warn_inaccessible(&error);
                     false
                 }
             }
         });
         if selection.targets.is_empty() {
-            if selection.failed_inspections == 0 {
+            if selection.failed_inspections.is_empty() {
                 tracing::info!("No build artifacts to clean.");
             }
             return Ok(selection.status());
         }
-        match mode {
-            None => selection.targets = Menu::choose(selection.targets, paths)?,
-            Some(CleanMode::Largest) => selection.targets.truncate(1),
-            Some(CleanMode::All | CleanMode::Current) => {}
-        }
-        selection.inspect_selected();
-        selection.remove_nested();
-        if selection.targets.is_empty() && selection.failed_inspections != 0 {
+        let selected = match mode {
+            None => Menu::choose(&selection.targets, paths)?,
+            Some(CleanMode::Largest) => BTreeSet::from([0]),
+            Some(CleanMode::All | CleanMode::Current) => (0..selection.targets.len()).collect(),
+        };
+        selection.inspect_selected(selected);
+        if selection.targets.is_empty() && !selection.failed_inspections.is_empty() {
             return Ok(ExitCode::FAILURE);
         }
-        if selection.targets.is_empty() || !Menu::confirm(&selection.targets, paths)? {
+        if selection.targets.is_empty()
+            || !Menu::confirm(&selection.targets, &selection.nested, paths)?
+        {
             tracing::info!("Cleanup cancelled.");
             return Ok(selection.status());
         }
         let mut request = serde_json::to_vec(&selection).map_err(Error::SelectionTransfer)?;
         request.push(b'\n');
         Supervisor::manual(&request)
+    }
+
+    fn clean_target(
+        &self,
+        target: &Target,
+        registry: Option<&Registry>,
+        cleanup: &Cleanup,
+    ) -> Result<(), Error> {
+        target.revalidate(registry, &cleanup.cancellation)?;
+        if let Some(registry) = registry {
+            for child in &self.nested {
+                if child.project.target().starts_with(target.project.target()) {
+                    child.revalidate(Some(registry), &cleanup.cancellation)?;
+                    child.project.validate_cleanup(
+                        child.filesystem,
+                        child.mode,
+                        &cleanup.cancellation,
+                    )?;
+                }
+            }
+            // A scan can register new descendants while the prompt is open.
+            // Empty targets were omitted from the preview and may have since been rebuilt.
+            for project in registry.nested_in(&target.project) {
+                if !self.nested.iter().any(|child| child.project == *project)
+                    && !project.is_empty()?
+                {
+                    return Err(Error::RegistrationChanged(project.target().to_owned()));
+                }
+            }
+        }
+        cleanup.clean_project(&target.project, target.filesystem, target.mode)
     }
 
     pub(crate) fn worker() -> Result<ExitCode, Error> {
@@ -283,15 +329,10 @@ impl Manual {
             Source::Current => None,
         };
         let mut cleaned = 0;
-        let mut failed = selection.failed_inspections;
-        for target in selection.targets {
+        let mut failed = selection.failed_inspections.len();
+        for target in &selection.targets {
             cleanup.cancellation.check()?;
-            let result = target
-                .revalidate(registry.as_ref(), &cleanup.cancellation)
-                .and_then(|()| {
-                    cleanup.clean_project(&target.project, target.filesystem, target.mode)
-                });
-            match result {
+            match selection.clean_target(target, registry.as_ref(), &cleanup) {
                 Ok(()) => cleaned += 1,
                 Err(Error::CleanupCancelled) => return Err(Error::CleanupCancelled),
                 Err(error) => {

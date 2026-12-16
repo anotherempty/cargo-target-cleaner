@@ -159,9 +159,13 @@ impl Menu<'_> {
         Ok(line)
     }
 
-    pub(super) fn confirm(targets: &[Target], paths: PathOptions) -> Result<bool, Error> {
+    pub(super) fn confirm(
+        targets: &[Target],
+        nested: &[Target],
+        paths: PathOptions,
+    ) -> Result<bool, Error> {
         Self::table(targets, View::Cleanup, paths)?;
-        for target in targets {
+        for target in targets.iter().chain(nested) {
             if matches!(target.mode, CleanTarget::UntaggedWorkspace) {
                 tracing::warn!(
                     "Missing CACHEDIR.TAG in {:?}. Cleanup removes every file in this directory.",
@@ -174,9 +178,9 @@ impl Menu<'_> {
         Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
     }
 
-    pub(super) fn choose(targets: Vec<Target>, paths: PathOptions) -> Result<Vec<Target>, Error> {
+    pub(super) fn choose(targets: &[Target], paths: PathOptions) -> Result<BTreeSet<usize>, Error> {
         let mut menu = Menu {
-            targets: &targets,
+            targets,
             paths,
             total_bytes: Manual::total_bytes(targets.iter()),
             cursor: 0,
@@ -191,18 +195,13 @@ impl Menu<'_> {
         {
             menu.interact(&term)?;
         } else {
-            Self::table(&targets, View::Cleanup, paths)?;
+            Self::table(targets, View::Cleanup, paths)?;
             let line = Self::prompt(
                 "Select target numbers separated by commas or spaces, or Enter to cancel.",
             )?;
             menu.select_numbers(&line)?;
         }
-        let selected = menu.selected;
-        Ok(targets
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, target)| selected.contains(&index).then_some(target))
-            .collect())
+        Ok(menu.selected)
     }
 
     fn select_numbers(&mut self, line: &str) -> Result<(), Error> {

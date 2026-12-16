@@ -56,6 +56,15 @@ impl Registry {
             .is_some_and(|group| group.contains(project))
     }
 
+    pub(super) fn nested_in<'a>(
+        &'a self,
+        parent: &'a Project,
+    ) -> impl Iterator<Item = &'a Project> {
+        self.filesystems.values().flatten().filter(move |project| {
+            project.target != parent.target && project.target.starts_with(&parent.target)
+        })
+    }
+
     fn read(path: &Path) -> Result<Self, Error> {
         match fs::read_to_string(path) {
             Ok(contents) => toml::from_str(&contents).map_err(|source| Error::RegistryRead {
@@ -221,7 +230,7 @@ impl Project {
     pub(super) const DEFAULT_TARGET: &str = "target";
     pub(super) const RUSTC_INFO: &str = ".rustc_info.json";
     pub(super) const GIT_MARKER: &str = ".git";
-    pub(super) const CACHE_TAG: &str = "CACHEDIR.TAG";
+    const CACHE_TAG: &str = "CACHEDIR.TAG";
     const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     const CACHE_COMMENT: &[u8] =
         b"\n# This file is a cache directory tag created by cargo-target-cleaner.\n";
@@ -262,6 +271,21 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    // The cache tag alone is not a build artifact. Zero-byte files still count.
+    pub(super) fn is_empty(&self) -> Result<bool, Error> {
+        let path = self.target();
+        let read_error = |source| Error::file(FileOperation::Read, path, source);
+        for entry in fs::read_dir(path).map_err(read_error)? {
+            let entry = entry.map_err(read_error)?;
+            if entry.file_name() != Self::CACHE_TAG
+                || !entry.file_type().map_err(read_error)?.is_file()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn manual_mode(&self, cancellation: &Cancellation) -> Result<CleanTarget, Error> {
