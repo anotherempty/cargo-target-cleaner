@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -17,7 +16,6 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    const DEFAULT_TARGET: &str = "target";
     const CARGO_DIRECTORY: &str = ".cargo";
 
     pub(crate) fn run(root: &Path) -> Result<(), Error> {
@@ -90,7 +88,9 @@ impl Scan {
         if matches!(path.to_str(), Some("/dev" | "/proc" | "/sys")) {
             return true;
         }
-        path.ends_with(".git") || path.ends_with(".cargo/registry") || path.ends_with(".cargo/git")
+        path.ends_with(Project::GIT_MARKER)
+            || path.ends_with(".cargo/registry")
+            || path.ends_with(".cargo/git")
     }
 
     fn discover(&mut self, directory: &Path) -> Result<(), Error> {
@@ -104,7 +104,7 @@ impl Scan {
                 Component::Normal(name) => target.push(name),
                 _ => return Ok(()),
             }
-            if !Self::file_type(&target)?.is_some_and(|kind| kind.is_dir()) {
+            if !Project::file_type(&target)?.is_some_and(|kind| kind.is_dir()) {
                 return Ok(());
             }
         }
@@ -126,20 +126,13 @@ impl Scan {
         Ok(())
     }
 
-    fn file_type(path: &Path) -> Result<Option<fs::FileType>, Error> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => Ok(Some(metadata.file_type())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(Error::file(FileOperation::Inspect, path, source)),
-        }
-    }
-
     fn is_build_directory(target: &Path) -> Result<bool, Error> {
-        if Self::file_type(&target.join(".rustc_info.json"))?.is_some_and(|kind| kind.is_file()) {
+        if Project::file_type(&target.join(Project::RUSTC_INFO))?.is_some_and(|kind| kind.is_file())
+        {
             return Ok(true);
         }
         let tag = target.join(Project::CACHE_TAG);
-        if !Self::file_type(&tag)?.is_some_and(|kind| kind.is_file()) {
+        if !Project::file_type(&tag)?.is_some_and(|kind| kind.is_file()) {
             return Ok(false);
         }
         let contents = fs::read_to_string(&tag)
@@ -177,12 +170,12 @@ struct CargoConfig {
 impl CargoConfig {
     fn target(directory: &Path) -> Result<PathBuf, Error> {
         let config = directory.join(Scan::CARGO_DIRECTORY);
-        if !Scan::file_type(&config)?.is_some_and(|kind| kind.is_dir()) {
-            return Ok(PathBuf::from(Scan::DEFAULT_TARGET));
+        if !Project::file_type(&config)?.is_some_and(|kind| kind.is_dir()) {
+            return Ok(PathBuf::from(Project::DEFAULT_TARGET));
         }
         for name in ["config", "config.toml"] {
             let path = config.join(name);
-            if !Scan::file_type(&path)?.is_some_and(|kind| kind.is_file()) {
+            if !Project::file_type(&path)?.is_some_and(|kind| kind.is_file()) {
                 continue;
             }
             let contents = fs::read_to_string(&path)
@@ -194,6 +187,6 @@ impl CargoConfig {
             }
             break;
         }
-        Ok(PathBuf::from(Scan::DEFAULT_TARGET))
+        Ok(PathBuf::from(Project::DEFAULT_TARGET))
     }
 }

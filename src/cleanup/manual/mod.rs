@@ -10,7 +10,7 @@ use super::filesystem::FilesystemId;
 use super::lock::CleanupLock;
 use super::registry::{Project, Registry};
 use super::supervisor::{Cancellation, Supervisor};
-use super::{Cleanup, Invocation};
+use super::{CleanTarget, Cleanup, Invocation};
 use crate::error::{CargoOperation, Error, FileOperation};
 use menu::Menu;
 pub(crate) use menu::PathOptions;
@@ -30,6 +30,7 @@ struct Target {
     project: Project,
     filesystem: FilesystemId,
     bytes: u64,
+    mode: CleanTarget,
 }
 
 impl Target {
@@ -63,6 +64,7 @@ impl Target {
             project,
             filesystem,
             bytes,
+            mode: CleanTarget::Explicit,
         }))
     }
 
@@ -95,9 +97,29 @@ enum Source {
 pub(crate) struct Manual {
     source: Source,
     targets: Vec<Target>,
+    failed_inspections: usize,
 }
 
 impl Manual {
+    fn inspect_selected(&mut self) {
+        let cancellation = Cancellation::default();
+        self.targets.retain_mut(|target| {
+            match target.project.is_untagged_workspace_target(&cancellation) {
+                Ok(untagged) => {
+                    if untagged {
+                        target.mode = CleanTarget::UntaggedWorkspace;
+                    }
+                    true
+                }
+                Err(error) => {
+                    self.failed_inspections += 1;
+                    tracing::error!("Skipping {:?}: {error}", target.project.target());
+                    false
+                }
+            }
+        });
+    }
+
     // A target's measured size already includes every nested target. Only
     // consider ancestors in this selection so a child can be cleaned alone.
     fn nested_indices<'a>(targets: impl Iterator<Item = &'a Target> + Clone) -> HashSet<usize> {
@@ -151,6 +173,7 @@ impl Manual {
                     project,
                     filesystem,
                     bytes,
+                    mode: CleanTarget::Explicit,
                 }),
                 Ok(None) => {}
                 Err(error @ Error::Output(_)) => return Err(error),
@@ -165,6 +188,7 @@ impl Manual {
         Ok(Self {
             source: Source::Registry,
             targets,
+            failed_inspections: 0,
         })
     }
 
@@ -179,6 +203,7 @@ impl Manual {
             Some(CleanMode::Current) => Self {
                 source: Source::Current,
                 targets: Target::current()?.into_iter().collect(),
+                failed_inspections: 0,
             },
             _ => Self::registered()?,
         };
@@ -210,10 +235,18 @@ impl Manual {
             Some(CleanMode::Largest) => selection.targets.truncate(1),
             Some(CleanMode::All | CleanMode::Current) => {}
         }
+        selection.inspect_selected();
         selection.remove_nested();
+        if selection.targets.is_empty() && selection.failed_inspections != 0 {
+            return Ok(ExitCode::FAILURE);
+        }
         if selection.targets.is_empty() || !Menu::confirm(&selection.targets, paths)? {
             tracing::info!("Cleanup cancelled.");
-            return Ok(ExitCode::SUCCESS);
+            return Ok(if selection.failed_inspections == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
         }
         let mut request = serde_json::to_vec(&selection).map_err(Error::SelectionTransfer)?;
         request.push(b'\n');
@@ -236,17 +269,17 @@ impl Manual {
             Source::Current => None,
         };
         let mut cleaned = 0;
-        let mut failed = 0;
+        let mut failed = selection.failed_inspections;
         for target in selection.targets {
             cleanup.cancellation.check()?;
             let result = target.command(registry.as_ref()).and_then(|command| {
-                cleanup.clean_project(command, &target.project, target.filesystem)
+                cleanup.clean_project(command, &target.project, target.filesystem, target.mode)
             });
             match result {
                 Ok(()) => cleaned += 1,
                 Err(Error::CleanupCancelled) => return Err(Error::CleanupCancelled),
                 Err(error) => {
-                    failed += 1;
+                    failed = failed.saturating_add(1);
                     tracing::error!("Failed to clean {:?}: {error}", target.project.target());
                 }
             }

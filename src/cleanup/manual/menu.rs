@@ -4,7 +4,7 @@ use std::path::Path;
 
 use console::{Key, Term, truncate_str};
 
-use super::{FilesystemId, Manual, Target};
+use super::{CleanTarget, FilesystemId, Manual, Target};
 use crate::error::Error;
 
 #[derive(Clone, Copy, clap::Args)]
@@ -161,6 +161,14 @@ impl Menu<'_> {
 
     pub(super) fn confirm(targets: &[Target], paths: PathOptions) -> Result<bool, Error> {
         Self::table(targets, View::Cleanup, paths)?;
+        for target in targets {
+            if matches!(target.mode, CleanTarget::UntaggedWorkspace) {
+                tracing::warn!(
+                    "Missing CACHEDIR.TAG in {:?}. Cleanup removes every file in this directory.",
+                    target.project.target()
+                );
+            }
+        }
         let answer = Self::prompt("Remove all build artifacts in the listed targets? [y/N]")?;
         let answer = answer.trim();
         Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))

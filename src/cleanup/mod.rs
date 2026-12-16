@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use process::ProcessTree;
 use supervisor::{Cancellation, Supervisor};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CargoOperation, Error, FileOperation};
 use free_space::{FreeSpaceConfig, FreeSpacePolicy};
@@ -28,6 +28,12 @@ use registry::Project;
 pub(crate) use scan::Scan;
 
 const STATE_DIRECTORY_NAME: &str = ".cargo-target-cleaner";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum CleanTarget {
+    Explicit,
+    UntaggedWorkspace,
+}
 
 pub struct Cleanup {
     cancellation: Cancellation,
@@ -85,7 +91,11 @@ impl Cleanup {
         if let Some(limit) = settings.max_target
             && Self::directory_exceeds(target, limit)?
         {
-            self.clean(invocation.command(CargoOperation::Clean), target)?;
+            self.clean(
+                invocation.command(CargoOperation::Clean),
+                target,
+                CleanTarget::Explicit,
+            )?;
         }
         self.cancellation.check()?;
         if let Some(registry) = registry {
@@ -100,16 +110,24 @@ impl Cleanup {
         command: Command,
         project: &Project,
         filesystem: filesystem::FilesystemId,
+        mode: CleanTarget,
     ) -> Result<(), Error> {
         // Selection and confirmation can take time. Recheck before deletion.
-        if project.revalidate()? != Some(filesystem) {
+        if project.revalidate()? != Some(filesystem)
+            || (matches!(mode, CleanTarget::UntaggedWorkspace)
+                && !project.is_untagged_workspace_target(&self.cancellation)?)
+        {
             return Err(Error::RegistrationChanged(project.target().to_owned()));
         }
         // Cargo only writes its cache tag when it creates the directory itself.
         let tag = project.cache_tag()?;
-        let cleanup = self.clean(command, project.target());
+        let cleanup = self.clean(command, project.target(), mode);
         // Registered paths can be symlink destinations, even after a failed clean.
-        let restoration = project.restore_target(tag.as_deref());
+        let restored_tag = match mode {
+            CleanTarget::UntaggedWorkspace if cleanup.is_ok() => Some(Project::NEW_CACHE_TAG),
+            _ => tag.as_deref(),
+        };
+        let restoration = project.restore_target(restored_tag);
         match (cleanup, restoration) {
             (Err(cleanup), Err(restoration)) => {
                 tracing::warn!("cargo-target-cleaner: {restoration}");
@@ -120,7 +138,7 @@ impl Cleanup {
         }
     }
 
-    fn clean(&self, mut command: Command, target: &Path) -> Result<(), Error> {
+    fn clean(&self, mut command: Command, target: &Path, mode: CleanTarget) -> Result<(), Error> {
         self.cancellation.check()?;
         // Cargo cleans both directories and expands templates in build-dir.
         // Only pass a path that Cargo can interpret literally.
@@ -128,7 +146,16 @@ impl Cleanup {
             .to_str()
             .filter(|path| target.is_absolute() && !path.contains(['{', '}']))
             .ok_or_else(|| Error::InvalidBuildDirectory(target.to_owned()))?;
-        command.arg("--target-dir").arg(target);
+        match mode {
+            CleanTarget::Explicit => {
+                command.arg("--target-dir").arg(target);
+            }
+            CleanTarget::UntaggedWorkspace => {
+                // Cargo requires a cache tag for an explicit target argument.
+                // Pin both directories for this confirmed workspace clean.
+                command.env("CARGO_TARGET_DIR", target);
+            }
+        }
         command.env(Self::BUILD_DIRECTORY_ENV, target);
         // Explicit config files and inline settings take precedence over the
         // environment. Override only build-dir and leave the user's build alone.

@@ -9,9 +9,11 @@ mod tests {
     const SMALL: &str = "light";
     const ARTIFACT: &str = "target/artifact";
     const TAG: &str = "target/CACHEDIR.TAG";
+    const MEMBER_SOURCE: &str = "target/cli/src/lib.rs";
     const LARGE_BYTES: u64 = 8 * 1024 * 1024;
     const SMALL_BYTES: u64 = 1024;
     const CONFIRM: &[u8] = b"yes\n";
+    const MISSING_TAG_WARNING: &str = "Missing CACHEDIR.TAG";
     const ALL: &[&str] = &["clean", "all"];
     const CURRENT: &[&str] = &["clean", "current"];
     const BIGGEST: &[&str] = &["clean", "largest"];
@@ -112,17 +114,34 @@ mod tests {
             self.home().join(name).join(ARTIFACT)
         }
 
-        fn preview(&self) -> Child {
-            let mut child = self.command(ALL).spawn().unwrap();
-            let mut output = BufReader::new(child.stdout.take().unwrap());
-            let mut line = String::new();
+        fn add_member(root: &Path) {
+            fs::create_dir_all(root.join("target/cli/src")).unwrap();
+            fs::write(root.join(MEMBER_SOURCE), "pub fn keep() {}\n").unwrap();
+            fs::write(
+                root.join("target/cli/Cargo.toml"),
+                "[package]\nname = 'cli'\nversion = '0.1.0'\nedition = '2024'\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = ['target/cli']\nresolver = '3'\n",
+            )
+            .unwrap();
+        }
+
+        fn read_table(output: &mut impl BufRead) -> String {
+            let mut table = String::new();
             loop {
-                line.clear();
-                assert_ne!(output.read_line(&mut line).unwrap(), 0);
-                if line.contains("Total size") {
-                    break;
+                assert_ne!(output.read_line(&mut table).unwrap(), 0);
+                if table.contains("Total size") {
+                    return table;
                 }
             }
+        }
+
+        fn preview(&self) -> Child {
+            let mut child = self.command(ALL).spawn().unwrap();
+            Self::read_table(&mut BufReader::new(child.stdout.take().unwrap()));
             child
         }
     }
@@ -272,6 +291,180 @@ mod tests {
         let again = Fixture::answer(command.spawn().unwrap(), CONFIRM);
         assert!(again.status.success(), "{again:?}");
         assert!(!root.join("target/debug").exists());
+    }
+
+    #[test]
+    fn missing_cache_tags_use_normal_confirmation_and_are_restored_after_cleanup() {
+        let fixture = Fixture::registered();
+        for name in [LARGEST, SMALL] {
+            fs::remove_file(fixture.home().join(name).join(TAG)).unwrap();
+        }
+        let declined = fixture.run(ALL, b"\n");
+        assert!(declined.status.success(), "{declined:?}");
+        let prompts = String::from_utf8_lossy(&declined.stderr);
+        assert!(prompts.contains(MISSING_TAG_WARNING));
+        assert!(prompts.contains("[y/N]"));
+        for name in [LARGEST, SMALL] {
+            assert!(fixture.artifact(name).is_file());
+            assert!(!fixture.home().join(name).join(TAG).exists());
+        }
+
+        // A registered project can now have different Cargo configuration.
+        let root = fixture.home().join(LARGEST);
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = 'other'\nbuild-dir = 'separate'\n",
+        )
+        .unwrap();
+        let other = root.join("other");
+        let separate = root.join("separate");
+        for directory in [&other, &separate] {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("keep"), "keep").unwrap();
+        }
+        let result = fixture.run(ALL, b"y\n");
+        assert!(result.status.success(), "{result:?}");
+        for directory in [&other, &separate] {
+            assert!(directory.join("keep").is_file());
+        }
+        for name in [LARGEST, SMALL] {
+            assert!(!fixture.artifact(name).exists());
+            assert!(fixture.home().join(name).join(TAG).is_file());
+        }
+        fixture.build(&fixture.home().join(SMALL));
+        let again = fixture.run(ALL, CONFIRM);
+        assert!(again.status.success(), "{again:?}");
+        assert!(!fixture.home().join(SMALL).join("target/debug").exists());
+    }
+
+    #[test]
+    fn untagged_target_containing_a_workspace_member_is_never_offered_for_cleanup() {
+        let fixture = Fixture::new();
+        let root = fixture.home().join(SMALL);
+        Fixture::add_member(&root);
+        fixture.build(&root);
+        assert!(!root.join(TAG).exists());
+        let mut command = fixture.command(CURRENT);
+        command.current_dir(&root);
+        let result = Fixture::answer(command.spawn().unwrap(), CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        let diagnostics = String::from_utf8_lossy(&result.stderr);
+        assert!(diagnostics.contains("project files"), "{diagnostics}");
+        assert!(!diagnostics.contains("[y/N]"));
+        assert!(root.join(MEMBER_SOURCE).is_file());
+        assert!(root.join("target/debug").is_dir());
+    }
+
+    #[test]
+    fn nested_git_worktree_blocks_only_its_untagged_target() {
+        let fixture = Fixture::registered();
+        let root = fixture.home().join(LARGEST);
+        fs::remove_file(root.join(TAG)).unwrap();
+        let worktree = root.join("target/checkouts/repo");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
+        let result = fixture.run(ALL, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        let preview = String::from_utf8_lossy(&result.stdout);
+        assert!(preview.contains(SMALL) && !preview.contains(LARGEST));
+        assert!(worktree.join(".git").is_file());
+        assert!(!fixture.artifact(SMALL).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_check_does_not_follow_links_out_of_the_target() {
+        let fixture = Fixture::registered();
+        let root = fixture.home().join(LARGEST);
+        fs::remove_file(root.join(TAG)).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("target/back")).unwrap();
+        let result = fixture.run(BIGGEST, CONFIRM);
+        assert!(result.status.success(), "{result:?}");
+        assert!(root.join("Cargo.toml").is_file());
+        assert!(!root.join(ARTIFACT).exists());
+    }
+
+    #[test]
+    fn worker_protects_members_added_after_the_preview_and_cleans_other_targets() {
+        let fixture = Fixture::registered();
+        let root = fixture.home().join(LARGEST);
+        fs::remove_file(root.join(TAG)).unwrap();
+        let pending = fixture.preview();
+        Fixture::add_member(&root);
+        let result = Fixture::answer(pending, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("project files"));
+        assert!(root.join(MEMBER_SOURCE).is_file());
+        assert!(root.join(ARTIFACT).is_file());
+        assert!(!fixture.artifact(SMALL).exists());
+    }
+
+    #[test]
+    fn inspection_failure_during_selection_only_excludes_the_affected_target() {
+        let fixture = Fixture::registered();
+        let mut child = fixture.command(PICK).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let choices = Fixture::read_table(&mut output);
+        assert!(choices.contains(LARGEST) && choices.contains(SMALL));
+
+        // A non-directory component makes inspection fail even when running as root.
+        let original = fixture.home().join(LARGEST);
+        let moved = fixture.home().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        fs::write(&original, "unavailable").unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"1,2\n").unwrap();
+        let preview = Fixture::read_table(&mut output);
+        assert!(preview.contains(SMALL) && !preview.contains(LARGEST));
+        let result = Fixture::answer(child, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        let diagnostics = String::from_utf8_lossy(&result.stderr);
+        assert!(diagnostics.contains("failed to inspect"), "{diagnostics}");
+        assert!(diagnostics.contains("Cleaned 1, failed 1"), "{diagnostics}");
+        assert!(moved.join(ARTIFACT).is_file());
+        assert!(!fixture.artifact(SMALL).exists());
+    }
+
+    #[test]
+    fn missing_tag_recovery_rechecks_cargo_markers_after_confirmation() {
+        let fixture = Fixture::registered();
+        let root = fixture.home().join(LARGEST);
+        fs::remove_file(root.join(TAG)).unwrap();
+        let pending = fixture.preview();
+        fs::remove_file(root.join("target/debug/.cargo-lock")).unwrap();
+        let result = Fixture::answer(pending, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(root.join(ARTIFACT).exists());
+        assert!(!root.join(TAG).exists());
+        assert!(!fixture.artifact(SMALL).exists());
+    }
+
+    #[test]
+    fn missing_tag_recovery_excludes_custom_targets_and_insufficient_evidence() {
+        let fixture = Fixture::new();
+        fixture.project(SMALL, SMALL_BYTES);
+        let root = fixture.home().join(SMALL);
+        fs::remove_file(root.join(TAG)).unwrap();
+        let mut command = fixture.command(CURRENT);
+        command.current_dir(&root);
+        let preview = Fixture::answer(command.spawn().unwrap(), b"\n");
+        assert!(String::from_utf8_lossy(&preview.stderr).contains(MISSING_TAG_WARNING));
+        let other = root.join("other");
+        fs::rename(root.join("target"), &other).unwrap();
+        let custom = Fixture::answer(
+            command.env("CARGO_TARGET_DIR", &other).spawn().unwrap(),
+            b"\n",
+        );
+        assert!(!String::from_utf8_lossy(&custom.stderr).contains(MISSING_TAG_WARNING));
+        assert!(other.join("artifact").is_file());
+        fs::rename(&other, root.join("target")).unwrap();
+        fs::remove_dir_all(root.join("target/debug")).unwrap();
+        let unverified = Fixture::answer(
+            command.env_remove("CARGO_TARGET_DIR").spawn().unwrap(),
+            b"\n",
+        );
+        assert!(!String::from_utf8_lossy(&unverified.stderr).contains(MISSING_TAG_WARNING));
+        assert!(root.join(ARTIFACT).is_file());
     }
 
     #[test]

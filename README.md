@@ -99,8 +99,8 @@ global setting when omitted.
 2. Run `cargo-target-cleaner clean` to choose targets. Use the arrow keys to move,
    Space to toggle a target, Enter to review and Escape to cancel. In a small
    terminal or with piped input, enter target numbers separated by commas or spaces.
-3. Check the full target paths and total size. Type `y` or `yes` to confirm. Pressing Enter
-   at the confirmation prompt or closing input cancels cleanup.
+3. Check the full target paths and total size. Type `y` or `yes` to confirm.
+   Pressing Enter at the confirmation prompt or closing input cancels cleanup.
    If you redirect stdout while entering your choices in a terminal, the target
    tables appear on stderr alongside the prompts.
 
@@ -117,6 +117,16 @@ You can skip the picker and go directly to confirmation with these commands.
 3. `cargo-target-cleaner clean current` asks Cargo for the current workspace's
    target directory. It works from a member directory without a registry.
 
+If a workspace's default `target` directory lacks `CACHEDIR.TAG`, manual cleanup
+checks for Rust compiler metadata, Cargo fingerprints and a build lock file.
+It skips the target if it finds a `Cargo.toml` or `.git` entry anywhere inside it,
+including in generated output. The check does not follow symlinks.
+When those checks pass, the cleaner warns you before the usual confirmation prompt.
+**This deletes everything in all listed targets, including unrelated files.**
+The worker repeats the checks before deletion and writes a new cache tag only
+when it recreates the directory after a successful clean. Automatic cleanup,
+custom target paths and invalid existing tags keep Cargo's usual checks.
+
 Manual cleanup ignores automatic thresholds. Directories containing only Cargo's
 `CACHEDIR.TAG` count as empty. Empty targets remain visible in `list` and are
 skipped during cleanup. If you select a target and one of its subdirectories,
@@ -124,8 +134,9 @@ the total and confirmation include only the parent. You can still select the
 subdirectory on its own. **Each cleanup removes all build
 artifacts in the selected target, including artifacts shared by other projects.**
 The worker acquires the cleanup lock after confirmation and rechecks the paths.
-It cleans one target at a time, continues after individual failures and returns
-a failing exit status if any cleanup fails or the lock is busy. The reported
+If inspection of a selected target fails, the cleaner reports it and offers the
+remaining targets for confirmation. It cleans one target at a time and returns
+a failing exit status if any inspection or cleanup fails or the lock is busy. The reported
 sizes are file sizes, so the actual disk space recovered can differ.
 
 ## Scan for existing projects

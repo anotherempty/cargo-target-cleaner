@@ -44,6 +44,8 @@ pub enum Error {
     CleanFailed(ExitStatus),
     #[error("skipping cleanup because the registered workspace or target changed for {}", .0.display())]
     RegistrationChanged(PathBuf),
+    #[error("refusing to clean an untagged target containing project files at {}", .0.display())]
+    ProjectInTarget(PathBuf),
     #[error("cannot safely use {} as a literal Cargo build directory", .0.display())]
     InvalidBuildDirectory(PathBuf),
     #[error("cargo clean exceeded its timeout of {0:?} and was terminated")]

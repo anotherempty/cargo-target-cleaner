@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use super::filesystem::FilesystemId;
+use super::supervisor::Cancellation;
 
 use crate::error::{Error, FileOperation};
 
@@ -215,9 +217,81 @@ impl TryFrom<ProjectFields> for Project {
 
 impl Project {
     pub(super) const MANIFEST_FILE_NAME: &str = "Cargo.toml";
+    pub(super) const DEFAULT_TARGET: &str = "target";
+    pub(super) const RUSTC_INFO: &str = ".rustc_info.json";
+    pub(super) const GIT_MARKER: &str = ".git";
     pub(super) const CACHE_TAG: &str = "CACHEDIR.TAG";
+    pub(super) const NEW_CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
+        # This file is a cache directory tag created by cargo-target-cleaner.\n";
+    const BUILD_PROFILES: [&str; 2] = ["debug", "release"];
     // Cargo writes a short text marker. Never buffer an arbitrary artifact.
     const MAX_TAG_BYTES: u64 = 4096;
+
+    pub(super) fn file_type(path: &Path) -> Result<Option<fs::FileType>, Error> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata.file_type())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::file(FileOperation::Inspect, path, source)),
+        }
+    }
+
+    // A pre-existing target may contain workspace members alongside artifacts.
+    // Inspect directory entries without following symlinks or running Cargo.
+    fn check_for_projects(&self, cancellation: &Cancellation) -> Result<(), Error> {
+        tracing::info!(
+            "Checking untagged target {:?} for project files",
+            self.target
+        );
+        let mut pending = vec![self.target.clone()];
+        while let Some(directory) = pending.pop() {
+            cancellation.check()?;
+            let read_error = |source| Error::file(FileOperation::Read, &directory, source);
+            for entry in fs::read_dir(&directory).map_err(read_error)? {
+                let entry = entry.map_err(read_error)?;
+                let name = entry.file_name();
+                if name.eq_ignore_ascii_case(OsStr::new(Self::MANIFEST_FILE_NAME))
+                    || name.eq_ignore_ascii_case(OsStr::new(Self::GIT_MARKER))
+                {
+                    return Err(Error::ProjectInTarget(entry.path()));
+                }
+                if entry.file_type().map_err(read_error)?.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A scan marker alone is insufficient to authorize a full workspace clean.
+    // Check each component without following links into other directories.
+    pub(super) fn is_untagged_workspace_target(
+        &self,
+        cancellation: &Cancellation,
+    ) -> Result<bool, Error> {
+        if self.target != self.workspace.join(Self::DEFAULT_TARGET)
+            || !Self::file_type(&self.target)?.is_some_and(|kind| kind.is_dir())
+            || Self::file_type(&self.target.join(Self::CACHE_TAG))?.is_some()
+        {
+            return Ok(false);
+        }
+        self.check_for_projects(cancellation)?;
+        if !Self::file_type(&self.target.join(Self::RUSTC_INFO))?.is_some_and(|kind| kind.is_file())
+        {
+            return Ok(false);
+        }
+        for profile in Self::BUILD_PROFILES {
+            let directory = self.target.join(profile);
+            if Self::file_type(&directory)?.is_some_and(|kind| kind.is_dir())
+                && Self::file_type(&directory.join(".fingerprint"))?
+                    .is_some_and(|kind| kind.is_dir())
+                && Self::file_type(&directory.join(".cargo-lock"))?
+                    .is_some_and(|kind| kind.is_file())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 
     pub(super) fn cache_tag(&self) -> Result<Option<Vec<u8>>, Error> {
         let path = self.target.join(Self::CACHE_TAG);
