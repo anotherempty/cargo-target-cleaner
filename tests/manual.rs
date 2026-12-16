@@ -685,8 +685,19 @@ mod tests {
                 // Privileged runners bypass mode bits.
                 return;
             }
+            let listing = fixture.run(LIST, b"");
             let result = fixture.run(ALL, CONFIRM);
             fs::set_permissions(&debug, permissions).unwrap();
+            assert!(!listing.status.success(), "{listing:?}");
+            let table = String::from_utf8_lossy(&listing.stdout);
+            assert!(!table.contains("No registered targets"));
+            assert!(!table.contains(LARGEST));
+            if partial {
+                assert!(table.contains(SMALL));
+            } else {
+                assert!(table.is_empty());
+                assert!(String::from_utf8_lossy(&listing.stderr).contains("Could not measure"));
+            }
             assert!(!result.status.success(), "{result:?}");
             assert!(fixture.artifact(LARGEST).exists());
             assert!(!fixture.artifact(SMALL).exists());

@@ -217,8 +217,12 @@ impl Manual {
 
     pub(crate) fn list(paths: PathOptions) -> Result<ExitCode, Error> {
         let listing = Self::registered()?;
-        Menu::show(&listing.targets, paths)?;
-        Ok(ExitCode::SUCCESS)
+        if listing.targets.is_empty() && !listing.failed_inspections.is_empty() {
+            tracing::error!("Could not measure any registered target.");
+        } else {
+            Menu::show(&listing.targets, paths)?;
+        }
+        Ok(listing.status())
     }
 
     pub(crate) fn clean(mode: Option<CleanMode>, paths: PathOptions) -> Result<ExitCode, Error> {

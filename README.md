@@ -95,7 +95,8 @@ global setting when omitted.
 
 1. Run `cargo-target-cleaner list` to see accessible registered targets, largest
    first, with their workspace path and estimated size.
-   If the list is empty, run `cargo-target-cleaner scan .` from your projects directory.
+   If no targets are registered, run `cargo-target-cleaner scan .` from your projects directory.
+   If a measurement fails, `list` shows any remaining targets and exits with a failure status.
 2. Run `cargo-target-cleaner clean` to choose targets. Use the arrow keys to move,
    Space to toggle a target, Enter to review and Escape to cancel. In a small
    terminal or with piped input, enter target numbers separated by commas or spaces.
