@@ -663,6 +663,86 @@ esac
     }
 
     #[test]
+    fn template_in_target_skips_cleanup_and_forwards_the_build() {
+        let fixture = Fixture::new(TARGET_LIMIT_CONFIG).unwrap();
+        fixture
+            .artifact("target/{workspace-root}/artifact", OVERSIZED_ARTIFACT_BYTES)
+            .unwrap();
+        let output = fixture
+            .run(&["build", "--target-dir", "../../target/{workspace-root}"])
+            .unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        let calls = fixture.calls().unwrap();
+        assert_eq!(calls.lines().count(), METADATA_AND_FORWARD_CALLS);
+        assert!(!calls.contains("clean "));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("literal Cargo build directory"));
+    }
+
+    #[test]
+    fn real_cargo_preserves_separate_build_directory_with_config_overrides() {
+        const BUILD_CONFIG: &str = "build.build-dir = '../shared build'";
+        const PACKAGE: &str = "[workspace]\n[package]\nname = 'separate-build'\nversion = '0.1.0'\nedition = '2024'\n";
+        const BUILD_ARGS: &[&str] = &["build", "--offline"];
+        const CONFIG_ARGS: &[&[&str]] = &[
+            &[],
+            &["--config", BUILD_CONFIG],
+            &["--config=.cargo/custom.toml"],
+        ];
+        for &args in CONFIG_ARGS {
+            let fixture = Fixture::new("").unwrap();
+            let project = fixture.root.join("project's \"output\"");
+            let home = fixture.root.join("home");
+            fs::create_dir_all(project.join("src")).unwrap();
+            fs::write(project.join("Cargo.toml"), PACKAGE).unwrap();
+            fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+            fs::create_dir(project.join(".cargo")).unwrap();
+            if args.is_empty() {
+                fs::write(project.join(".cargo/config.toml"), BUILD_CONFIG).unwrap();
+            } else {
+                fs::write(project.join(".cargo/custom.toml"), BUILD_CONFIG).unwrap();
+            }
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
+            command
+                .args(["exec", "--"])
+                .args(BUILD_ARGS)
+                .args(args)
+                .current_dir(&project)
+                .env("HOME", &home)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_BUILD_DIR");
+            let build = command.output().unwrap();
+            assert!(build.status.success(), "{args:?}: {build:?}");
+            let keep = fixture.root.join("shared build/keep");
+            let remove = project.join("target/remove");
+            fs::write(&keep, "shared").unwrap();
+            fs::write(&remove, "stale").unwrap();
+            fixture.global(LOW_DISK_CONFIG).unwrap();
+            if args.is_empty() {
+                // Select the scanned project from a different workspace so
+                // cleanup loads the scanned project's own Cargo configuration.
+                let scan = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+                    .arg("scan")
+                    .arg(&project)
+                    .env("HOME", &home)
+                    .output()
+                    .unwrap();
+                assert!(scan.status.success(), "{scan:?}");
+                fs::create_dir(fixture.root.join("src")).unwrap();
+                fs::write(fixture.root.join("Cargo.toml"), PACKAGE).unwrap();
+                fs::write(fixture.root.join("src/main.rs"), "fn main() {}").unwrap();
+                command.current_dir(&fixture.root);
+            }
+            let rebuild = command.output().unwrap();
+            assert!(rebuild.status.success(), "{args:?}: {rebuild:?}");
+            assert!(!remove.exists(), "{args:?}: {rebuild:?}");
+            assert_eq!(fs::read_to_string(&keep).unwrap(), "shared");
+            let built = command.get_current_dir().unwrap();
+            assert!(built.join("target/debug/separate-build").is_file());
+        }
+    }
+
+    #[test]
     fn real_cargo_cleans_workspace_configured_target_then_rebuilds_member() {
         let fixture = Fixture::new("").unwrap();
         fs::write(
@@ -1211,6 +1291,15 @@ esac
                 selected.run(&["build"]).unwrap().status.code(),
                 Some(FORWARDED_EXIT_CODE)
             );
+            // A scan skips the symlink itself but must retain the canonical
+            // destination previously registered through the wrapper.
+            let scan = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+                .arg("scan")
+                .arg(&selected.root)
+                .env("HOME", selected.root.join("home"))
+                .output()
+                .unwrap();
+            assert!(scan.status.success(), "{scan:?}");
             selected.global(LOW_DISK_CONFIG).unwrap();
             let building = if clean_other_project {
                 &current

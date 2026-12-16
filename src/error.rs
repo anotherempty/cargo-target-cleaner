@@ -34,6 +34,10 @@ pub enum Error {
     ProcessSupervision(#[source] io::Error),
     #[error("cargo clean failed ({0})")]
     CleanFailed(ExitStatus),
+    #[error("skipping cleanup because the registered workspace or target changed for {}", .0.display())]
+    RegistrationChanged(PathBuf),
+    #[error("cannot safely use {} as a literal Cargo build directory", .0.display())]
+    InvalidBuildDirectory(PathBuf),
     #[error("cargo clean exceeded its timeout of {0:?} and was terminated")]
     CleanTimeout(std::time::Duration),
     #[error("failed to wait for cargo clean: {0}")]
@@ -57,6 +61,8 @@ pub enum Error {
         path: PathBuf,
         source: toml::de::Error,
     },
+    #[error("cannot register a non-UTF-8 path in TOML: {}", .0.display())]
+    RegistryPathEncoding(PathBuf),
     #[error("serialize project registry {}: {source}", path.display())]
     RegistryWrite {
         path: PathBuf,

@@ -76,7 +76,7 @@ across_projects = true
 4. `verbose`: show cleanup progress and timings on stderr; defaults to `false`.
 
 Specify thresholds as positive whole numbers in GiB. Omit `[free_space]` to disable
-free-space cleanup and project registration. Existing config files are preserved during setup.
+free-space cleanup and automatic project registration. Existing config files are preserved during setup.
 
 For a project-specific size limit, add `.cargo-target-cleaner.toml` at the project root:
 
@@ -89,6 +89,28 @@ The nearest project configuration determines the size limit instead of the globa
 configuration; an empty file disables size-based cleanup. `verbose` inherits the
 global setting when omitted.
 `[free_space]` is global-only and cannot be set or disabled by a project config.
+
+## Scan for existing projects
+
+Run `cargo-target-cleaner scan` to search from `/` on Unix, including mounted
+filesystems, or the current drive's root on Windows. To limit the search to a
+directory, run `cargo-target-cleaner scan ~/dev`.
+
+The scan updates `~/.cargo-target-cleaner/projects.toml` even if automatic
+registration is disabled. It merges discoveries with existing registrations,
+deduplicates shared targets, removes missing entries and reports totals.
+It never runs Cargo or deletes build artifacts. **Newly registered targets are
+eligible for future automatic cleanup when cross-project cleanup is enabled.**
+
+1. A project needs a package or workspace `Cargo.toml` and an existing build
+   directory containing `.rustc_info.json` or Cargo's `CACHEDIR.TAG`.
+2. The scanner checks `target` or a relative `build.target-dir` inside the project
+   specified in its own `.cargo/config` or `.cargo/config.toml`. Use the wrapper
+   to register external, symlinked or environment-configured targets.
+3. The scanner skips symlinks during traversal, recognized build directories,
+   Git metadata, Cargo registry and Git caches, and Unix `/dev`, `/proc` and `/sys`.
+   It counts errors in subdirectories and continues. An unreadable starting
+   directory or a registry failure makes the command fail.
 
 ## How it works
 
@@ -108,13 +130,19 @@ global setting when omitted.
    `~/.cargo-target-cleaner/projects.toml`, grouped by target filesystem. Projects are
    discovered as you use the wrapper, without scanning your disk. Each registry
    update refreshes filesystem identities, removes missing projects or targets,
-   and deduplicates shared target directories. The refreshed registry stays in memory
+   and deduplicates shared target directories. The registry stores canonical paths
+   and drops entries whose workspace or target now resolves elsewhere. The cleaner
+   checks both paths again before cleaning a registered target.
+   The refreshed registry stays in memory
    until both cleanup policies succeed, then is merged with concurrent registrations
    and saved atomically. Inaccessible registered projects are skipped with a warning
    and retained for a later attempt. Failed cleanup leaves the registry unchanged.
 3. The free-space policy runs first, then the target-size policy. Each policy cleans
    at most one target directory. Cleanup removes **all Cargo artifacts in the selected target**,
-   including other profiles or projects sharing it. Source files remain intact.
+   including other profiles or projects sharing it. The cleaner overrides Cargo's
+   `build.build-dir` only for cleanup so separate build directories outside the
+   selected target stay intact. It skips cleanup for paths containing braces or
+   invalid UTF-8 because Cargo cannot use them literally as build directories.
    Each `cargo clean` has a 10-minute timeout. Cleanup runs in a dedicated Unix
    process group or Windows Job Object, including subprocesses launched by Cargo
    shims. On timeout or cancellation, the worker terminates that group and waits

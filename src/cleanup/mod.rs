@@ -3,6 +3,7 @@ mod free_space;
 mod lock;
 mod process;
 mod registry;
+mod scan;
 mod supervisor;
 
 use std::ffi::{OsStr, OsString};
@@ -22,6 +23,7 @@ use crate::error::{CargoOperation, Error, FileOperation};
 use free_space::{FreeSpaceConfig, FreeSpacePolicy};
 use lock::CleanupLock;
 use registry::Project;
+pub(crate) use scan::Scan;
 
 const STATE_DIRECTORY_NAME: &str = ".cargo-target-cleaner";
 
@@ -31,6 +33,7 @@ pub struct Cleanup {
 
 impl Cleanup {
     const CLEAN_TIMEOUT: Duration = Duration::from_secs(600);
+    const BUILD_DIRECTORY_ENV: &str = "CARGO_BUILD_BUILD_DIR";
 
     pub fn before_command(args: &[OsString]) -> Result<(), Error> {
         if Invocation::parse(args).is_none() {
@@ -92,12 +95,27 @@ impl Cleanup {
 
     fn clean(&self, mut command: Command, target: &Path) -> Result<(), Error> {
         self.cancellation.check()?;
+        // Cargo cleans both directories and expands templates in build-dir.
+        // Only pass a path that Cargo can interpret literally.
+        let literal = target
+            .to_str()
+            .filter(|path| target.is_absolute() && !path.contains(['{', '}']))
+            .ok_or_else(|| Error::InvalidBuildDirectory(target.to_owned()))?;
+        command.arg("--target-dir").arg(target);
+        command.env(Self::BUILD_DIRECTORY_ENV, target);
+        // Explicit config files and inline settings take precedence over the
+        // environment. Override only build-dir and leave the user's build alone.
+        if command.get_args().any(Invocation::is_config) {
+            let value = toml::Value::String(literal.to_owned());
+            command
+                .arg(Invocation::CONFIG)
+                .arg(format!("build.build-dir={value}"));
+        }
         let started = Instant::now();
         tracing::info!(
             "cargo-target-cleaner: running cargo clean ({})",
             target.display()
         );
-        command.arg("--target-dir").arg(target);
         let status = ProcessTree::spawn(command)?.wait(Self::CLEAN_TIMEOUT, &self.cancellation)?;
         if !status.success() {
             return Err(Error::CleanFailed(status));
@@ -301,6 +319,15 @@ struct Invocation<'a> {
 
 impl<'a> Invocation<'a> {
     const METADATA_FORMAT: &'static str = "--format-version=1";
+    const CONFIG: &'static str = "--config";
+    const INLINE_CONFIG: &'static str = "--config=";
+
+    fn is_config(arg: &OsStr) -> bool {
+        arg == Self::CONFIG
+            || arg
+                .as_encoded_bytes()
+                .starts_with(Self::INLINE_CONFIG.as_bytes())
+    }
 
     fn parse(args: &'a [OsString]) -> Option<Self> {
         let mut result = Self {
@@ -329,7 +356,7 @@ impl<'a> Invocation<'a> {
                 result.manifest = Some(Path::new(value));
             } else if arg == "--target-dir" {
                 result.target = Some(Path::new(args.next()?));
-            } else if arg == "--config" || arg == "-Z" || arg == "--color" {
+            } else if arg == Self::CONFIG || arg == "-Z" || arg == "--color" {
                 result.shared.push(arg.as_os_str());
                 result.shared.push(args.next()?.as_os_str());
             } else if arg == "--locked" || arg == "--offline" || arg == "--frozen" {
@@ -345,7 +372,7 @@ impl<'a> Invocation<'a> {
                     // Cargo's unstable directory switch changes config resolution.
                     // Forward it untouched rather than clean the wrong workspace.
                     return None;
-                } else if text.starts_with("--config=")
+                } else if text.starts_with(Self::INLINE_CONFIG)
                     || text.starts_with("--color=")
                     || text.starts_with("-Z")
                 {

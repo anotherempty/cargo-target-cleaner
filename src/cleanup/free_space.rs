@@ -60,6 +60,10 @@ impl FreeSpacePolicy {
                     } else {
                         project.clean_command()
                     };
+                    // Measuring the remaining candidates may have taken a long time.
+                    if project.revalidate()? != Some(filesystem) {
+                        return Err(Error::RegistrationChanged(project.target().to_owned()));
+                    }
                     let cleanup = cleanup.clean(command, project.target());
                     // Restore symlink destinations even after partial or timed-out cleanup.
                     let restoration = std::fs::create_dir_all(project.target()).map_err(|source| {

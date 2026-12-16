@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -41,6 +42,10 @@ impl App {
                 Self::print(&shell.integration().setup()?)
             }
             Some(CliCommand::Uninstall { shell }) => Self::print(&shell.integration().remove()?),
+            Some(CliCommand::Scan { root }) => {
+                crate::cleanup::Scan::run(&root)?;
+                Ok(ExitCode::SUCCESS)
+            }
             Some(CliCommand::Exec { args }) => Self::forward(&args),
             Some(CliCommand::CleanupWorker { args }) => {
                 match crate::cleanup::Cleanup::worker(&args) {
@@ -111,6 +116,11 @@ enum CliCommand {
     Uninstall {
         #[arg(value_enum)]
         shell: ShellKind,
+    },
+    /// Register existing Cargo build directories under a directory or the entire disk.
+    Scan {
+        #[arg(default_value = std::path::MAIN_SEPARATOR_STR)]
+        root: PathBuf,
     },
     /// Run Cargo, checking cleanup thresholds before build commands.
     Exec {

@@ -50,17 +50,8 @@ impl Registry {
         let mut refreshed = Self::default();
         for (filesystem, projects) in self.filesystems {
             for project in projects {
-                let resolved =
-                    Project::resolve(&project.workspace, &project.target).and_then(|resolved| {
-                        resolved
-                            .map(|project| {
-                                FilesystemId::resolve(&project.target)
-                                    .map(|filesystem| (filesystem, project))
-                            })
-                            .transpose()
-                    });
-                match resolved {
-                    Ok(Some((filesystem, project))) => refreshed.insert_at(filesystem, project),
+                match project.revalidate() {
+                    Ok(Some(current)) => refreshed.insert_at(current, project),
                     Ok(None) => {}
                     Err(error) => {
                         project.warn_inaccessible(&error);
@@ -72,7 +63,11 @@ impl Registry {
         refreshed
     }
 
-    pub(super) fn persist(self) -> Result<(), Error> {
+    pub(super) fn len(&self) -> usize {
+        self.filesystems.values().map(Vec::len).sum()
+    }
+
+    pub(super) fn persist(self) -> Result<usize, Error> {
         let home = std::env::var_os(Self::HOME_ENV)
             .filter(|home| !home.is_empty())
             .ok_or(Error::MissingRegistryHome)?;
@@ -120,13 +115,13 @@ impl Registry {
         // Dropping the file releases the lock, including on any error above.
         drop(lock);
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET,
-            projects = registry.filesystems.values().map(Vec::len).sum::<usize>(),
+            projects = registry.len(),
             "cargo-target-cleaner: project registry updated"
         );
-        Ok(())
+        Ok(registry.len())
     }
 
-    fn insert(&mut self, project: Project) -> Result<(), Error> {
+    pub(super) fn insert(&mut self, project: Project) -> Result<(), Error> {
         let filesystem = FilesystemId::resolve(&project.target)?;
         self.insert_at(filesystem, project);
         Ok(())
@@ -179,7 +174,7 @@ impl Registry {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "ProjectFields")]
 pub(super) struct Project {
     workspace: PathBuf,
@@ -204,24 +199,31 @@ impl TryFrom<ProjectFields> for Project {
 }
 
 impl Project {
-    const MANIFEST_FILE_NAME: &str = "Cargo.toml";
+    pub(super) const MANIFEST_FILE_NAME: &str = "Cargo.toml";
 
     fn warn_inaccessible(&self, error: &Error) {
         tracing::warn!(workspace = %self.workspace.display(), target = %self.target.display(),
             "cargo-target-cleaner: skipping inaccessible registered project: {error}");
     }
 
+    // Registration stores canonical destinations, including intentional symlinks.
+    // Never adopt a new destination when refreshing an existing registration.
+    pub(super) fn revalidate(&self) -> Result<Option<FilesystemId>, Error> {
+        if Self::resolve(&self.workspace, &self.target)?.as_ref() != Some(self) {
+            return Ok(None);
+        }
+        FilesystemId::resolve(&self.target).map(Some)
+    }
+
     fn eligible_size(&self, filesystem: FilesystemId) -> Result<Option<u64>, Error> {
-        if Self::resolve(&self.workspace, &self.target)?.is_none()
-            || FilesystemId::resolve(&self.target)? != filesystem
-        {
+        if self.revalidate()? != Some(filesystem) {
             return Ok(None);
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, target = %self.target.display(), "cargo-target-cleaner: measuring registered target");
         Self::target_size(&self.target, None).map(Some)
     }
 
-    fn resolve(workspace: &Path, target: &Path) -> Result<Option<Self>, Error> {
+    pub(super) fn resolve(workspace: &Path, target: &Path) -> Result<Option<Self>, Error> {
         // Stored paths must be absolute; relative entries must never select a
         // target according to a later caller's working directory.
         if !workspace.is_absolute() || !target.is_absolute() {
@@ -253,9 +255,7 @@ impl Project {
     }
 
     pub(super) fn is_current(&self, workspace: &Path, target: &Path) -> Result<bool, Error> {
-        Ok(Self::resolve(workspace, target)?.is_some_and(|current| {
-            self.workspace == current.workspace && self.target == current.target
-        }))
+        Ok(Self::resolve(workspace, target)?.as_ref() == Some(self))
     }
 
     pub(super) fn clean_command(&self) -> Command {
