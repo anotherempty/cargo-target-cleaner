@@ -138,7 +138,7 @@ impl Scan {
         if Self::file_type(&target.join(".rustc_info.json"))?.is_some_and(|kind| kind.is_file()) {
             return Ok(true);
         }
-        let tag = target.join("CACHEDIR.TAG");
+        let tag = target.join(Project::CACHE_TAG);
         if !Self::file_type(&tag)?.is_some_and(|kind| kind.is_file()) {
             return Ok(false);
         }

@@ -1,6 +1,7 @@
 mod filesystem;
 mod free_space;
 mod lock;
+mod manual;
 mod process;
 mod registry;
 mod scan;
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use crate::error::{CargoOperation, Error, FileOperation};
 use free_space::{FreeSpaceConfig, FreeSpacePolicy};
 use lock::CleanupLock;
+pub(crate) use manual::{CleanMode, Manual, PathOptions};
 use registry::Project;
 pub(crate) use scan::Scan;
 
@@ -91,6 +93,31 @@ impl Cleanup {
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: cleanup checks complete; forwarding Cargo command");
         Ok(())
+    }
+
+    fn clean_project(
+        &self,
+        command: Command,
+        project: &Project,
+        filesystem: filesystem::FilesystemId,
+    ) -> Result<(), Error> {
+        // Selection and confirmation can take time. Recheck before deletion.
+        if project.revalidate()? != Some(filesystem) {
+            return Err(Error::RegistrationChanged(project.target().to_owned()));
+        }
+        // Cargo only writes its cache tag when it creates the directory itself.
+        let tag = project.cache_tag()?;
+        let cleanup = self.clean(command, project.target());
+        // Registered paths can be symlink destinations, even after a failed clean.
+        let restoration = project.restore_target(tag.as_deref());
+        match (cleanup, restoration) {
+            (Err(cleanup), Err(restoration)) => {
+                tracing::warn!("cargo-target-cleaner: {restoration}");
+                Err(cleanup)
+            }
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 
     fn clean(&self, mut command: Command, target: &Path) -> Result<(), Error> {
@@ -310,6 +337,7 @@ pub(crate) enum PolicyError {
     TooLarge(Threshold),
 }
 
+#[derive(Default)]
 struct Invocation<'a> {
     toolchain: Option<&'a OsStr>,
     manifest: Option<&'a Path>,
@@ -330,12 +358,7 @@ impl<'a> Invocation<'a> {
     }
 
     fn parse(args: &'a [OsString]) -> Option<Self> {
-        let mut result = Self {
-            toolchain: None,
-            manifest: None,
-            target: None,
-            shared: Vec::new(),
-        };
+        let mut result = Self::default();
         let mut args = args.iter().peekable();
         if args
             .peek()

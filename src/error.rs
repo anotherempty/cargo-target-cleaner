@@ -15,6 +15,14 @@ pub enum Error {
     CurrentDirectory(#[source] io::Error),
     #[error("failed to write output: {0}")]
     Output(#[source] io::Error),
+    #[error("failed to read selection: {0}")]
+    Input(#[source] io::Error),
+    #[error("enter target numbers from 1 to {count}, separated by commas or spaces")]
+    InvalidSelection { count: usize },
+    #[error("another cleanup is running, try again after it finishes")]
+    CleanupBusy,
+    #[error("failed to transfer the confirmed selection: {0}")]
+    SelectionTransfer(#[source] serde_json::Error),
     #[error("failed to write help: {0}")]
     Help(#[source] io::Error),
     #[error("failed to execute cargo: {0}")]

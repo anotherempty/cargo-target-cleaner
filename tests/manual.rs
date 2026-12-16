@@ -1,0 +1,390 @@
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Output, Stdio};
+
+    const LARGEST: &str = "heavy";
+    const SMALL: &str = "light";
+    const ARTIFACT: &str = "target/artifact";
+    const TAG: &str = "target/CACHEDIR.TAG";
+    const LARGE_BYTES: u64 = 8 * 1024 * 1024;
+    const SMALL_BYTES: u64 = 1024;
+    const CONFIRM: &[u8] = b"yes\n";
+    const ALL: &[&str] = &["clean", "all"];
+    const CURRENT: &[&str] = &["clean", "current"];
+    const BIGGEST: &[&str] = &["clean", "largest"];
+    const PICK: &[&str] = &["clean"];
+    const LIST: &[&str] = &["list"];
+    const REGISTRY: &str = ".cargo-target-cleaner/projects.toml";
+
+    struct Fixture(tempfile::TempDir);
+
+    impl Fixture {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn home(&self) -> &Path {
+            self.0.path()
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
+            command
+                .args(args)
+                .current_dir(self.home())
+                .env("HOME", self.home())
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        }
+
+        fn answer(mut child: Child, input: &[u8]) -> Output {
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        }
+
+        fn run(&self, args: &[&str], input: &[u8]) -> Output {
+            Self::answer(self.command(args).spawn().unwrap(), input)
+        }
+
+        fn project(&self, name: &str, bytes: u64) -> PathBuf {
+            let root = self.home().join(name);
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = 'manual-test'\nversion = '0.1.0'\nedition = '2024'\n",
+            )
+            .unwrap();
+            self.build(&root);
+            let artifact = root.join(ARTIFACT);
+            fs::File::create(&artifact).unwrap().set_len(bytes).unwrap();
+            artifact
+        }
+
+        fn build(&self, root: &Path) {
+            let build = Command::new(env!("CARGO"))
+                .arg("check")
+                .current_dir(root)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .output()
+                .unwrap();
+            assert!(build.status.success(), "{build:?}");
+        }
+
+        fn nested() -> Self {
+            let fixture = Self::new();
+            fixture.project(SMALL, SMALL_BYTES);
+            let root = fixture.home().join(SMALL);
+            let scan = fixture.run(&["scan", SMALL], b"");
+            assert!(scan.status.success(), "{scan:?}");
+            fs::create_dir(root.join(".cargo")).unwrap();
+            fs::write(
+                root.join(".cargo/config.toml"),
+                "[build]\ntarget-dir = 'target/nested'\n",
+            )
+            .unwrap();
+            fixture.build(&root);
+            let scan = fixture.run(&["scan", SMALL], b"");
+            assert!(scan.status.success(), "{scan:?}");
+            fixture
+        }
+
+        fn registered() -> Self {
+            let fixture = Self::new();
+            fixture.project(SMALL, SMALL_BYTES);
+            fixture.project(LARGEST, LARGE_BYTES);
+            let scan = fixture.run(&["scan", "."], b"");
+            assert!(scan.status.success(), "{scan:?}");
+            fixture
+        }
+
+        fn artifact(&self, name: &str) -> PathBuf {
+            self.home().join(name).join(ARTIFACT)
+        }
+
+        fn preview(&self) -> Child {
+            let mut child = self.command(ALL).spawn().unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(output.read_line(&mut line).unwrap(), 0);
+                if line.contains("Total size") {
+                    break;
+                }
+            }
+            child
+        }
+    }
+
+    #[test]
+    fn list_is_read_only_and_empty_commands_are_noops() {
+        let empty = Fixture::new();
+        for args in [LIST, ALL, BIGGEST, PICK] {
+            let output = empty.run(args, b"");
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("No registered targets"));
+        }
+        assert!(!empty.home().join(REGISTRY).exists());
+
+        let fixture = Fixture::registered();
+        let registry = fixture.home().join(REGISTRY);
+        let before = fs::read(&registry).unwrap();
+        let listed = fixture.run(LIST, b"");
+        assert!(listed.status.success(), "{listed:?}");
+        let text = String::from_utf8(listed.stdout).unwrap();
+        assert!(
+            text.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .eq(["#", "Size", "Workspace"])
+        );
+        assert!(!text.contains("→"));
+        assert!(text.lines().any(|row| row.ends_with(LARGEST)));
+        assert!(text.lines().any(|row| row.ends_with(SMALL)));
+        assert!(text.contains("MiB"));
+        assert!(text.find(LARGEST).unwrap() < text.find(SMALL).unwrap());
+        assert!(text.contains("Total size"));
+        assert_eq!(fs::read(registry).unwrap(), before);
+        assert!(fixture.artifact(LARGEST).is_file());
+    }
+
+    #[test]
+    fn verbose_prefixes_paths_with_the_target_filesystem_only_when_requested() {
+        let fixture = Fixture::registered();
+        let registry: toml::Value =
+            toml::from_str(&fs::read_to_string(fixture.home().join(REGISTRY)).unwrap()).unwrap();
+        let filesystem = registry["filesystems"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        let prefix = format!("[FS {filesystem}] ");
+        for args in [LIST, PICK, BIGGEST, ALL, CURRENT] {
+            let mut command = fixture.command(args);
+            command.current_dir(fixture.home().join(SMALL));
+            let plain = Fixture::answer(command.spawn().unwrap(), b"");
+            let verbose = Fixture::answer(command.arg("-v").spawn().unwrap(), b"");
+            assert!(plain.status.success(), "{plain:?}");
+            assert!(verbose.status.success(), "{verbose:?}");
+            let plain = String::from_utf8(plain.stdout).unwrap();
+            let verbose = String::from_utf8(verbose.stdout).unwrap();
+            assert!(!plain.contains("[FS "));
+            assert!(verbose.contains(&prefix), "{verbose}");
+            assert_eq!(verbose.replace(&prefix, ""), plain);
+        }
+    }
+
+    #[test]
+    fn redirected_progress_stays_off_stdout_and_has_no_terminal_controls() {
+        let fixture = Fixture::registered();
+        for args in [LIST, PICK, BIGGEST, ALL, CURRENT] {
+            let mut command = fixture.command(args);
+            command.current_dir(fixture.home().join(SMALL));
+            let output = Fixture::answer(command.spawn().unwrap(), b"");
+            assert!(output.status.success(), "{output:?}");
+            let progress = String::from_utf8_lossy(&output.stderr);
+            let expected = if args == CURRENT {
+                "(1 total)"
+            } else {
+                "(2 total)"
+            };
+            assert!(progress.contains(expected), "{progress}");
+            assert!(!progress.contains('\x1b'));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("Measuring"));
+        }
+    }
+
+    #[test]
+    fn enter_decline_eof_and_invalid_selections_do_not_clean() {
+        let fixture = Fixture::registered();
+        for (args, answer) in [
+            (ALL, b"n\n".as_slice()),
+            (BIGGEST, b""),
+            (PICK, b"\n"),
+            (PICK, b"1\n\n"),
+        ] {
+            let result = fixture.run(args, answer);
+            assert!(result.status.success(), "{result:?}");
+        }
+        for input in [b"0\ny\n".as_slice(), b"1,3\ny\n", b"none\ny\n"] {
+            assert!(!fixture.run(PICK, input).status.success());
+        }
+        assert!(fixture.artifact(LARGEST).is_file());
+        assert!(fixture.artifact(SMALL).is_file());
+    }
+
+    #[test]
+    fn largest_and_numbered_selection_only_clean_confirmed_targets() {
+        let fixture = Fixture::registered();
+        let result = fixture.run(PICK, b"2, 2\ny\n");
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 1, failed 0"));
+        assert!(fixture.artifact(LARGEST).is_file());
+        assert!(!fixture.artifact(SMALL).exists());
+
+        let result = fixture.run(BIGGEST, CONFIRM);
+        assert!(result.status.success(), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(SMALL));
+        assert!(!fixture.artifact(LARGEST).exists());
+    }
+
+    #[test]
+    fn current_resolves_from_a_subdirectory_without_a_registry() {
+        let fixture = Fixture::new();
+        let artifact = fixture.project(SMALL, SMALL_BYTES);
+        let mut command = fixture.command(CURRENT);
+        command.current_dir(fixture.home().join(SMALL).join("src"));
+        let cancelled = Fixture::answer(command.spawn().unwrap(), b"n\n");
+        assert!(cancelled.status.success(), "{cancelled:?}");
+        assert!(String::from_utf8_lossy(&cancelled.stdout).contains("Workspace → Target"));
+        assert!(artifact.is_file());
+        let cleaned = Fixture::answer(command.spawn().unwrap(), CONFIRM);
+        assert!(cleaned.status.success(), "{cleaned:?}");
+        assert!(!artifact.exists());
+        assert!(!fixture.home().join(REGISTRY).exists());
+    }
+
+    #[test]
+    fn rebuilt_targets_can_be_cleaned_again() {
+        let fixture = Fixture::new();
+        fixture.project(SMALL, SMALL_BYTES);
+        let root = fixture.home().join(SMALL);
+        let tag = fs::read(root.join(TAG)).unwrap();
+        let mut command = fixture.command(CURRENT);
+        command.current_dir(&root);
+        let cleaned = Fixture::answer(command.spawn().unwrap(), CONFIRM);
+        assert!(cleaned.status.success(), "{cleaned:?}");
+        assert_eq!(fs::read(root.join(TAG)).unwrap(), tag);
+        fixture.build(&root);
+        let again = Fixture::answer(command.spawn().unwrap(), CONFIRM);
+        assert!(again.status.success(), "{again:?}");
+        assert!(!root.join("target/debug").exists());
+    }
+
+    #[test]
+    fn nested_targets_count_once_and_can_be_selected_independently() {
+        const NESTED_OUTPUT: &str = "target/nested/debug";
+        let fixture = Fixture::nested();
+        let root = fixture.home().join(SMALL);
+        assert!(root.join(NESTED_OUTPUT).is_dir());
+        let listed = fixture.run(LIST, b"");
+        let list = String::from_utf8(listed.stdout).unwrap();
+        let preview = fixture.run(ALL, b"n\n");
+        let table = String::from_utf8(preview.stdout).unwrap();
+        assert!(!table.contains("nested"));
+        assert!(table.contains("Total size"));
+        assert_eq!(list.lines().last(), table.lines().last());
+        let child = fixture.run(PICK, b"2\ny\n");
+        assert!(child.status.success(), "{child:?}");
+        assert!(root.join(ARTIFACT).is_file());
+        assert!(!root.join(NESTED_OUTPUT).exists());
+
+        for (args, answer) in [(ALL, CONFIRM), (PICK, b"1,2\ny\n".as_slice())] {
+            fixture.build(&root);
+            assert!(root.join(NESTED_OUTPUT).is_dir());
+            let result = fixture.run(args, answer);
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 1, failed 0"));
+            assert!(!root.join(ARTIFACT).exists());
+            assert!(!root.join(NESTED_OUTPUT).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_prompts_keep_both_tables_visible_when_stdout_is_redirected() {
+        use std::os::fd::FromRawFd;
+        use std::ptr;
+
+        let fixture = Fixture::registered();
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two descriptors and uses default terminal settings.
+        let status = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, 0);
+        // SAFETY: each descriptor from the successful openpty is owned exactly once.
+        let (mut input, terminal) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        let child = fixture.command(PICK).stdin(terminal).spawn().unwrap();
+        input.write_all(b"1\nn\n").unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let text = String::from_utf8(result.stderr).unwrap();
+        let (choices, review) = text.split_once("Select target numbers").unwrap();
+        assert!(choices.contains(LARGEST) && choices.contains(SMALL));
+        assert!(review.contains(LARGEST) && !review.contains(SMALL));
+        assert!(review.contains("Remove all build artifacts"));
+        assert!(fixture.artifact(LARGEST).is_file());
+    }
+
+    #[test]
+    fn all_honors_the_cleanup_lock_and_ignores_thresholds() {
+        let fixture = Fixture::registered();
+        let lock =
+            fs::File::create(fixture.home().join(".cargo-target-cleaner/cleanup.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let busy = fixture.run(ALL, CONFIRM);
+        assert!(!busy.status.success());
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("another cleanup"));
+        assert!(fixture.artifact(LARGEST).is_file());
+        assert!(fixture.artifact(SMALL).is_file());
+        drop(lock);
+        let result = fixture.run(ALL, CONFIRM);
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 2, failed 0"));
+        assert!(!fixture.artifact(LARGEST).exists());
+        assert!(!fixture.artifact(SMALL).exists());
+        let again = fixture.run(ALL, b"");
+        assert!(again.status.success(), "{again:?}");
+        assert!(String::from_utf8_lossy(&again.stderr).contains("No build artifacts"));
+        let listed = fixture.run(LIST, b"");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        assert!(text.contains(LARGEST) && text.contains(SMALL));
+    }
+
+    #[test]
+    fn cargo_failure_keeps_cleaning_the_other_selected_targets() {
+        let fixture = Fixture::registered();
+        fs::write(fixture.home().join(LARGEST).join("Cargo.toml"), "[invalid").unwrap();
+        let result = fixture.run(PICK, b"1,2\nyes\n");
+        assert!(!result.status.success(), "{result:?}");
+        let diagnostics = String::from_utf8_lossy(&result.stderr);
+        assert!(diagnostics.contains("cargo clean failed"), "{diagnostics}");
+        assert!(diagnostics.contains("Cleaned 1, failed 1"));
+        assert!(fixture.artifact(LARGEST).is_file());
+        assert!(!fixture.artifact(SMALL).exists());
+    }
+
+    #[test]
+    fn changed_selection_fails_without_preventing_other_cleanups() {
+        let fixture = Fixture::registered();
+        let pending = fixture.preview();
+        fs::remove_file(fixture.home().join(LARGEST).join("Cargo.toml")).unwrap();
+        let result = Fixture::answer(pending, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 1, failed 1"));
+        assert!(fixture.artifact(LARGEST).is_file());
+        assert!(!fixture.artifact(SMALL).exists());
+    }
+}

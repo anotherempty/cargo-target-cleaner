@@ -2,6 +2,7 @@
 #[cfg(unix)]
 mod tests {
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -70,12 +71,16 @@ esac
         }
 
         fn command(&self) -> Command {
+            self.command_with(&["exec", "--", "build"])
+        }
+
+        fn command_with(&self, args: &[&str]) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
             let mut paths = vec![self.root().join("bin")];
             paths.extend(std::env::split_paths(
                 &std::env::var_os("PATH").unwrap_or_default(),
             ));
-            command.args(["exec", "--", "build"])
+            command.args(args)
                 .current_dir(self.root())
                 .env("HOME", self.root().join("home"))
                 .env("ROOT", self.root())
@@ -155,6 +160,26 @@ esac
                 }
             }
         }
+    }
+
+    #[test]
+    fn manual_cleanup_cancels_the_worker_when_the_prompting_process_dies() {
+        let fixture = Fixture::new();
+        fs::write(fixture.root().join("artifacts/marker"), "built").unwrap();
+        let mut parent = fixture
+            .command_with(&["clean", "current"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        parent.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+        fixture.ready(&mut parent);
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        fixture.wait_for_release();
+        fixture.assert_gone("leader");
+        fixture.assert_gone("descendant");
+        assert!(fixture.root().join("target").is_dir());
+        fixture.reap_worker();
     }
 
     #[test]

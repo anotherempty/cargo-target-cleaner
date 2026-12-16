@@ -23,16 +23,34 @@ impl Registry {
 
     pub(super) fn register(workspace: &Path, target: &Path) -> Result<Self, Error> {
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, workspace = %workspace.display(), "cargo-target-cleaner: updating project registry");
-        let home = std::env::var_os(Self::HOME_ENV)
-            .filter(|home| !home.is_empty())
-            .ok_or(Error::MissingRegistryHome)?;
-        let directory = PathBuf::from(home).join(super::STATE_DIRECTORY_NAME);
-        let path = directory.join(Self::FILE_NAME);
-        let mut registry = Self::read(&path)?.refresh();
+        let mut registry = Self::load()?;
         if let Some(current) = Project::resolve(workspace, target)? {
             registry.insert(current)?;
         }
         Ok(registry)
+    }
+
+    fn directory() -> Result<PathBuf, Error> {
+        let home = std::env::var_os(Self::HOME_ENV)
+            .filter(|home| !home.is_empty())
+            .ok_or(Error::MissingRegistryHome)?;
+        Ok(PathBuf::from(home).join(super::STATE_DIRECTORY_NAME))
+    }
+
+    pub(super) fn load() -> Result<Self, Error> {
+        Ok(Self::read(&Self::directory()?.join(Self::FILE_NAME))?.refresh())
+    }
+
+    pub(super) fn into_projects(self) -> impl Iterator<Item = (FilesystemId, Project)> {
+        self.filesystems
+            .into_iter()
+            .flat_map(|(id, projects)| projects.into_iter().map(move |project| (id, project)))
+    }
+
+    pub(super) fn contains(&self, filesystem: FilesystemId, project: &Project) -> bool {
+        self.filesystems
+            .get(&filesystem)
+            .is_some_and(|group| group.contains(project))
     }
 
     fn read(path: &Path) -> Result<Self, Error> {
@@ -68,10 +86,7 @@ impl Registry {
     }
 
     pub(super) fn persist(self) -> Result<usize, Error> {
-        let home = std::env::var_os(Self::HOME_ENV)
-            .filter(|home| !home.is_empty())
-            .ok_or(Error::MissingRegistryHome)?;
-        let directory = PathBuf::from(home).join(super::STATE_DIRECTORY_NAME);
+        let directory = Self::directory()?;
         fs::create_dir_all(&directory)
             .map_err(|source| Error::file(FileOperation::Create, &directory, source))?;
         let path = directory.join(Self::FILE_NAME);
@@ -200,8 +215,45 @@ impl TryFrom<ProjectFields> for Project {
 
 impl Project {
     pub(super) const MANIFEST_FILE_NAME: &str = "Cargo.toml";
+    pub(super) const CACHE_TAG: &str = "CACHEDIR.TAG";
+    // Cargo writes a short text marker. Never buffer an arbitrary artifact.
+    const MAX_TAG_BYTES: u64 = 4096;
 
-    fn warn_inaccessible(&self, error: &Error) {
+    pub(super) fn cache_tag(&self) -> Result<Option<Vec<u8>>, Error> {
+        let path = self.target.join(Self::CACHE_TAG);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() <= Self::MAX_TAG_BYTES => {
+                fs::read(&path)
+                    .map(Some)
+                    .map_err(|source| Error::file(FileOperation::Read, &path, source))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::file(FileOperation::Inspect, &path, source)),
+        }
+    }
+
+    pub(super) fn restore_target(&self, tag: Option<&[u8]>) -> Result<(), Error> {
+        match fs::create_dir(&self.target) {
+            Ok(()) => {}
+            // Never install a marker into an existing or partially cleaned target.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && self.target.is_dir() =>
+            {
+                return Ok(());
+            }
+            Err(source) => return Err(Error::file(FileOperation::Create, &self.target, source)),
+        }
+        if let Some(contents) = tag {
+            let path = self.target.join(Self::CACHE_TAG);
+            fs::File::create_new(&path)
+                .and_then(|mut file| file.write_all(contents))
+                .map_err(|source| Error::file(FileOperation::Write, &path, source))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn warn_inaccessible(&self, error: &Error) {
         tracing::warn!(workspace = %self.workspace.display(), target = %self.target.display(),
             "cargo-target-cleaner: skipping inaccessible registered project: {error}");
     }
@@ -215,7 +267,7 @@ impl Project {
         FilesystemId::resolve(&self.target).map(Some)
     }
 
-    fn eligible_size(&self, filesystem: FilesystemId) -> Result<Option<u64>, Error> {
+    pub(super) fn eligible_size(&self, filesystem: FilesystemId) -> Result<Option<u64>, Error> {
         if self.revalidate()? != Some(filesystem) {
             return Ok(None);
         }
@@ -254,6 +306,10 @@ impl Project {
         &self.target
     }
 
+    pub(super) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     pub(super) fn is_current(&self, workspace: &Path, target: &Path) -> Result<bool, Error> {
         Ok(Self::resolve(workspace, target)?.as_ref() == Some(self))
     }
@@ -274,6 +330,7 @@ impl Project {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(Error::file(FileOperation::Resolve, root, error)),
         };
+        let tag = root.join(Self::CACHE_TAG);
         let mut pending = vec![root];
         let mut size = 0_u64;
         while let Some(path) = pending.pop() {
@@ -295,7 +352,7 @@ impl Project {
                             .path(),
                     );
                 }
-            } else if metadata.is_file() {
+            } else if metadata.is_file() && path != tag {
                 size = size.saturating_add(metadata.len());
                 if stop_after.is_some_and(|limit| size > limit) {
                     return Ok(size);

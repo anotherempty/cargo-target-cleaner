@@ -14,6 +14,12 @@ type FilesystemNumber = u32;
 #[serde(try_from = "String", into = "String")]
 pub(super) struct FilesystemId(FilesystemNumber);
 
+impl std::fmt::Display for FilesystemId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 impl TryFrom<String> for FilesystemId {
     type Error = std::num::ParseIntError;
 

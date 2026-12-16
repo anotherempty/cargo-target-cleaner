@@ -1,6 +1,6 @@
 use std::ffi::OsString;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,13 +11,28 @@ pub(super) struct Supervisor;
 impl Supervisor {
     const WAIT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
     pub(super) fn run(args: &[OsString]) -> Result<(), Error> {
-        let executable = std::env::current_exe().map_err(Error::Supervisor)?;
-        let mut command = Command::new(executable);
-        command
-            .arg("cleanup-worker")
-            .arg("--")
-            .args(args)
-            .stdin(Stdio::piped());
+        let mut command = Self::worker("cleanup-worker")?;
+        command.arg("--").args(args);
+        let status = Self::wait(command, None)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::SupervisorFailed(status))
+        }
+    }
+
+    pub(super) fn manual(selection: &[u8]) -> Result<ExitCode, Error> {
+        let status = Self::wait(Self::worker("manual-worker")?, Some(selection))?;
+        match status.code() {
+            Some(0) => Ok(ExitCode::SUCCESS),
+            Some(1) => Ok(ExitCode::FAILURE),
+            _ => Err(Error::SupervisorFailed(status)),
+        }
+    }
+
+    fn worker(name: &str) -> Result<Command, Error> {
+        let mut command = Command::new(std::env::current_exe().map_err(Error::Supervisor)?);
+        command.arg(name).stdin(Stdio::piped());
         // Keep the worker alive when the terminal or caller kills the wrapper.
         // It owns the cleanup lock and observes wrapper death through pipe EOF.
         #[cfg(unix)]
@@ -30,11 +45,23 @@ impl Supervisor {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
         }
+        Ok(command)
+    }
+
+    fn wait(mut command: Command, selection: Option<&[u8]>) -> Result<ExitStatus, Error> {
         let mut worker = command.spawn().map_err(Error::Supervisor)?;
         // Child::wait normally closes stdin. Keep this handle until the worker
         // exits; its closure is our cancellation signal, not ordinary input.
         let mut lifeline = worker.stdin.take();
         let mut wait_error = None;
+        // Send the confirmed selection once, then keep the same pipe open for
+        // cancellation. This also avoids command-line limits on large registries.
+        if let (Some(input), Some(selection)) = (&mut lifeline, selection)
+            && let Err(error) = input.write_all(selection)
+        {
+            wait_error = Some(error);
+            drop(lifeline.take());
+        }
         let status = loop {
             match worker.wait() {
                 Ok(status) => break status,
@@ -52,11 +79,7 @@ impl Supervisor {
         if let Some(error) = wait_error {
             return Err(Error::Supervisor(error));
         }
-        if status.success() {
-            Ok(())
-        } else {
-            Err(Error::SupervisorFailed(status))
-        }
+        Ok(status)
     }
 }
 

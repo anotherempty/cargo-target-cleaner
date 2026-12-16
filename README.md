@@ -3,6 +3,7 @@
 A Cargo wrapper that automatically frees disk space before build commands. It runs
 `cargo clean` when a target exceeds its size limit or free disk space falls below
 its minimum, then forwards your command to Cargo.
+You can also inspect and clean existing targets manually without shell integration.
 
 ## Setup
 
@@ -90,11 +91,48 @@ configuration; an empty file disables size-based cleanup. `verbose` inherits the
 global setting when omitted.
 `[free_space]` is global-only and cannot be set or disabled by a project config.
 
+## Manual cleanup
+
+1. Run `cargo-target-cleaner list` to see accessible registered targets, largest
+   first, with their workspace path and estimated size.
+   If the list is empty, run `cargo-target-cleaner scan .` from your projects directory.
+2. Run `cargo-target-cleaner clean` to choose targets. Use the arrow keys to move,
+   Space to toggle a target, Enter to review and Escape to cancel. In a small
+   terminal or with piped input, enter target numbers separated by commas or spaces.
+3. Check the full target paths and total size. Type `y` or `yes` to confirm. Pressing Enter
+   at the confirmation prompt or closing input cancels cleanup.
+   If you redirect stdout while entering your choices in a terminal, the target
+   tables appear on stderr alongside the prompts.
+
+Use `cargo-target-cleaner list -v` or `cargo-target-cleaner clean -v` to show
+the filesystem ID next to each path. The ID identifies the filesystem that
+stores the build artifacts, even when the workspace is on a different filesystem.
+
+You can skip the picker and go directly to confirmation with these commands.
+
+1. `cargo-target-cleaner clean largest` selects the largest registered target
+   across all filesystems.
+2. `cargo-target-cleaner clean all` selects every accessible registered target
+   across all filesystems.
+3. `cargo-target-cleaner clean current` asks Cargo for the current workspace's
+   target directory. It works from a member directory without a registry.
+
+Manual cleanup ignores automatic thresholds. Directories containing only Cargo's
+`CACHEDIR.TAG` count as empty. Empty targets remain visible in `list` and are
+skipped during cleanup. If you select a target and one of its subdirectories,
+the total and confirmation include only the parent. You can still select the
+subdirectory on its own. **Each cleanup removes all build
+artifacts in the selected target, including artifacts shared by other projects.**
+The worker acquires the cleanup lock after confirmation and rechecks the paths.
+It cleans one target at a time, continues after individual failures and returns
+a failing exit status if any cleanup fails or the lock is busy. The reported
+sizes are file sizes, so the actual disk space recovered can differ.
+
 ## Scan for existing projects
 
 Run `cargo-target-cleaner scan` to search from `/` on Unix, including mounted
 filesystems, or the current drive's root on Windows. To limit the search to a
-directory, run `cargo-target-cleaner scan ~/dev`.
+directory, run `cargo-target-cleaner scan /path/to/projects`.
 
 The scan updates `~/.cargo-target-cleaner/projects.toml` even if automatic
 registration is disabled. It merges discoveries with existing registrations,
@@ -182,7 +220,7 @@ On macOS or Windows, install the relevant shells and run
 Run unit and cleanup tests, formatting, and Clippy locally:
 
 ```sh
-cargo test --bin cargo-target-cleaner --test cleanup
+cargo test --bin cargo-target-cleaner --test cleanup --test manual --test scan --test supervision
 cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 ```

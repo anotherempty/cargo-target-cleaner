@@ -5,13 +5,14 @@ use std::process::{Command, ExitCode};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
+use crate::cleanup::{CleanMode, Manual, PathOptions};
 use crate::error::Error;
 
 #[derive(Parser)]
 #[command(
     name = "cargo-target-cleaner",
     version,
-    about = "Automatic per-project Cargo cleanup"
+    about = "Inspect and clean Cargo targets manually or before builds"
 )]
 pub struct App {
     #[command(subcommand)]
@@ -42,6 +43,9 @@ impl App {
                 Self::print(&shell.integration().setup()?)
             }
             Some(CliCommand::Uninstall { shell }) => Self::print(&shell.integration().remove()?),
+            Some(CliCommand::List(paths)) => Manual::list(paths),
+            Some(CliCommand::Clean { mode, paths }) => Manual::clean(mode, paths),
+            Some(CliCommand::ManualWorker) => Manual::worker(),
             Some(CliCommand::Scan { root }) => {
                 crate::cleanup::Scan::run(&root)?;
                 Ok(ExitCode::SUCCESS)
@@ -103,6 +107,8 @@ impl App {
 #[derive(Subcommand)]
 enum CliCommand {
     #[command(hide = true)]
+    ManualWorker,
+    #[command(hide = true)]
     CleanupWorker {
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -121,6 +127,15 @@ enum CliCommand {
     Scan {
         #[arg(default_value = std::path::MAIN_SEPARATOR_STR)]
         root: PathBuf,
+    },
+    /// List registered Cargo targets by size, largest first.
+    List(PathOptions),
+    /// Select targets interactively or choose a mode. Always ask before cleaning.
+    Clean {
+        #[arg(value_enum)]
+        mode: Option<CleanMode>,
+        #[command(flatten)]
+        paths: PathOptions,
     },
     /// Run Cargo, checking cleanup thresholds before build commands.
     Exec {
