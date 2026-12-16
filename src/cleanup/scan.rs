@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::lock::CleanupLock;
 use super::registry::{Project, Registry};
 use crate::error::{Error, FileOperation};
 
@@ -36,10 +37,18 @@ impl Scan {
             }
         }
 
-        // Merge under the registry lock only after traversal. Builds can keep
-        // registering projects while a long scan is running.
+        // A target can be temporarily absent between cargo clean and restoration.
+        // Take the locks in the same order as automatic cleanup, after traversal.
         let found = scan.discovered.len();
-        let registered = scan.discovered.persist()?;
+        let lock = match CleanupLock::try_acquire()? {
+            Some(lock) => lock,
+            None => {
+                tracing::info!("Waiting for cleanup to finish before saving scan results");
+                CleanupLock::acquire()?
+            }
+        };
+        let registered = scan.discovered.persist(&lock)?;
+        drop(lock);
         tracing::info!(
             "Scan complete. Targets found = {found}, total registered = {registered}, errors skipped = {}",
             scan.skipped

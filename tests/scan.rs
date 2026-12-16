@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde::Deserialize;
 
@@ -27,19 +28,27 @@ impl Fixture {
         self.home().join(".cargo-target-cleaner/projects.toml")
     }
 
-    fn scan(&self, root: &Path) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+    fn scan_command(&self, root: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
+        command
             .arg("scan")
             .arg(root)
             .env("HOME", self.home())
-            .env("PATH", self.home())
-            .output()
-            .unwrap()
+            .env("PATH", self.home());
+        command
+    }
+
+    fn scan(&self, root: &Path) -> Output {
+        self.scan_command(root).output().unwrap()
     }
 
     fn targets(&self, root: &Path) -> Vec<PathBuf> {
         let output = self.scan(root);
         assert!(output.status.success(), "{output:?}");
+        self.registered()
+    }
+
+    fn registered(&self) -> Vec<PathBuf> {
         let registry: Registry =
             toml::from_str(&fs::read_to_string(self.registry()).unwrap()).unwrap();
         let mut targets: Vec<_> = registry
@@ -96,6 +105,33 @@ fn scans_merge_deduplicate_and_prune_without_running_cargo_or_cleaning() {
     );
     fs::remove_dir_all(second_target).unwrap();
     assert!(fixture.targets(fixture.home()).is_empty());
+}
+
+#[test]
+fn scan_waits_for_restoration_before_pruning_and_merging() {
+    let fixture = Fixture::new();
+    let existing = fixture.project("existing", WORKSPACE);
+    let target = existing.join(TARGET);
+    assert_eq!(fixture.targets(&existing), std::slice::from_ref(&target));
+    let new = fixture.project("new", PACKAGE);
+    let lock = fs::File::open(fixture.home().join(".cargo-target-cleaner/cleanup.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    let mut scan = fixture
+        .scan_command(&new)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut diagnostics = BufReader::new(scan.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("Waiting for cleanup") {
+        assert_ne!(diagnostics.read_line(&mut line).unwrap(), 0, "{line}");
+    }
+    assert_eq!(fixture.registered(), std::slice::from_ref(&target));
+    fs::create_dir(&target).unwrap();
+    drop(lock);
+    assert!(scan.wait().unwrap().success());
+    assert_eq!(fixture.registered(), [target, new.join(TARGET)]);
 }
 
 #[test]

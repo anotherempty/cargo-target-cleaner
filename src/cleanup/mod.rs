@@ -72,7 +72,7 @@ impl Cleanup {
         let _guard = tracing::subscriber::set_default(crate::diagnostics::Diagnostics::subscriber(
             settings.verbose,
         ));
-        let Some(_cleanup_lock) = CleanupLock::try_acquire()? else {
+        let Some(cleanup_lock) = CleanupLock::try_acquire()? else {
             tracing::info!("cargo-target-cleaner: another cleanup is running; skipping cleanup");
             return Ok(());
         };
@@ -95,7 +95,7 @@ impl Cleanup {
         }
         self.cancellation.check()?;
         if let Some(registry) = registry {
-            registry.persist()?;
+            registry.persist(&cleanup_lock)?;
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: cleanup checks complete; forwarding Cargo command");
         Ok(())

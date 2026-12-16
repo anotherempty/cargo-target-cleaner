@@ -149,6 +149,8 @@ directory, run `cargo-target-cleaner scan /path/to/projects`.
 The scan updates `~/.cargo-target-cleaner/projects.toml` even if automatic
 registration is disabled. It merges discoveries with existing registrations,
 deduplicates shared targets, removes missing entries and reports totals.
+If cleanup is running when traversal finishes, the scan waits for cleanup to
+finish before saving results so that temporarily missing targets stay registered.
 It never runs Cargo or deletes build artifacts. **Newly registered targets with
 valid cache tags are eligible for future automatic cleanup when cross-project
 cleanup is enabled.**

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::CleanTarget;
 use super::filesystem::FilesystemId;
+use super::lock::CleanupLock;
 use super::supervisor::Cancellation;
 
 use crate::error::{Error, FileOperation};
@@ -87,7 +88,7 @@ impl Registry {
         self.filesystems.values().map(Vec::len).sum()
     }
 
-    pub(super) fn persist(self) -> Result<usize, Error> {
+    pub(super) fn persist(self, _cleanup_lock: &CleanupLock) -> Result<usize, Error> {
         let directory = Self::directory()?;
         fs::create_dir_all(&directory)
             .map_err(|source| Error::file(FileOperation::Create, &directory, source))?;
