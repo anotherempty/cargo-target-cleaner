@@ -8,6 +8,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const METADATA_CALL_INDEX: usize = 0;
+    const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
     const CLEAN_CALL_INDEX: usize = 1;
     const FORWARD_AFTER_CLEAN_INDEX: usize = 2;
     const CLEAN_AND_FORWARD_CALLS: usize = 3;
@@ -29,6 +30,8 @@ mod tests {
     // An intentionally unattainable free-space requirement forces cleanup.
     const REGISTRATION_CONFIG: &str =
         "[free_space]\nmin_free_space_gib = 1\nacross_projects = true";
+    const LOCAL_FREE_SPACE: &str =
+        "[free_space]\nmin_free_space_gib = 1000000000\nacross_projects = false";
     const LOW_DISK_CONFIG: &str =
         "[free_space]\nmin_free_space_gib = 1000000000\nacross_projects = true";
 
@@ -63,6 +66,7 @@ mod tests {
             fs::create_dir_all(root.join("bin"))?;
             fs::create_dir_all(root.join("home"))?;
             fs::create_dir_all(root.join("target"))?;
+            fs::write(root.join("target/CACHEDIR.TAG"), CACHE_TAG)?;
             fs::create_dir_all(root.join("member/src"))?;
             fs::write(root.join(".cargo-target-cleaner.toml"), config)?;
             fs::write(root.join("Cargo.toml"), "[workspace]\n")?;
@@ -301,10 +305,7 @@ esac
         assert!(
             lines[METADATA_CALL_INDEX].starts_with("+stable metadata --config net.offline=true")
         );
-        assert!(
-            lines[CLEAN_CALL_INDEX]
-                .starts_with("+stable clean --config net.offline=true --target-dir ")
-        );
+        assert!(lines[CLEAN_CALL_INDEX].starts_with("clean --target-dir "));
         assert_eq!(
             lines[FORWARD_AFTER_CLEAN_INDEX],
             "+stable build --config net.offline=true"
@@ -350,6 +351,7 @@ esac
         fixture
             .artifact("custom target/artifact", OVERSIZED_ARTIFACT_BYTES)
             .unwrap();
+        fs::write(fixture.root.join("custom target/CACHEDIR.TAG"), CACHE_TAG).unwrap();
         let output = fixture
             .run(&["build", "--target-dir=../../custom target"])
             .unwrap();
@@ -361,7 +363,7 @@ esac
                 .lines()
                 .nth(CLEAN_CALL_INDEX)
                 .unwrap()
-                .ends_with("/member/src/../../custom target")
+                .ends_with("/custom target")
         );
     }
 
@@ -386,7 +388,7 @@ esac
                 .lines()
                 .nth(CLEAN_CALL_INDEX)
                 .unwrap()
-                .starts_with("clean --manifest-path ")
+                .starts_with("clean --target-dir ")
         );
     }
 
@@ -668,6 +670,11 @@ esac
         fixture
             .artifact("target/{workspace-root}/artifact", OVERSIZED_ARTIFACT_BYTES)
             .unwrap();
+        fs::write(
+            fixture.root.join("target/{workspace-root}/CACHEDIR.TAG"),
+            CACHE_TAG,
+        )
+        .unwrap();
         let output = fixture
             .run(&["build", "--target-dir", "../../target/{workspace-root}"])
             .unwrap();
@@ -719,8 +726,12 @@ esac
             fs::write(&remove, "stale").unwrap();
             fixture.global(LOW_DISK_CONFIG).unwrap();
             if args.is_empty() {
-                // Select the scanned project from a different workspace so
-                // cleanup loads the scanned project's own Cargo configuration.
+                // An unrelated build must never invoke this project's compiler.
+                fs::write(
+                    project.join(".cargo/config.toml"),
+                    format!("{BUILD_CONFIG}\nbuild.rustc = 'missing-scanned-compiler'\n"),
+                )
+                .unwrap();
                 let scan = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
                     .arg("scan")
                     .arg(&project)
@@ -841,6 +852,55 @@ esac
         );
     }
     #[test]
+    fn automatic_selection_skips_untagged_and_invalid_larger_targets() {
+        let old = Fixture::with_global(REGISTRATION_CONFIG).unwrap();
+        old.artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+            .unwrap();
+        old.run(&["build"]).unwrap();
+        old.global(LOW_DISK_CONFIG).unwrap();
+        let tag = old.root.join("target/CACHEDIR.TAG");
+        fs::remove_file(&tag).unwrap();
+        for invalid in [false, true] {
+            if invalid {
+                fs::write(&tag, "invalid").unwrap();
+            }
+            let current = Fixture::new("").unwrap();
+            current.artifact("target/artifact", BYTES_PER_GIB).unwrap();
+            let output = current
+                .command(&["build"])
+                .unwrap()
+                .env("HOME", old.root.join("home"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+            let calls = current.calls().unwrap();
+            assert_eq!(
+                calls.lines().nth(CLEAN_CALL_INDEX).unwrap(),
+                format!(
+                    "clean --target-dir {}",
+                    current.root.join("target").display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn local_automatic_policies_reject_untagged_targets() {
+        for global in [LOCAL_FREE_SPACE, TARGET_LIMIT_CONFIG] {
+            let fixture = Fixture::with_global(global).unwrap();
+            fs::remove_file(fixture.root.join(".cargo-target-cleaner.toml")).unwrap();
+            fs::remove_file(fixture.root.join("target/CACHEDIR.TAG")).unwrap();
+            fixture
+                .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+                .unwrap();
+            let result = fixture.run(&["build"]).unwrap();
+            assert_eq!(result.status.code(), Some(FORWARDED_EXIT_CODE));
+            assert!(!fixture.calls().unwrap().contains("clean "));
+            assert!(String::from_utf8_lossy(&result.stderr).contains("CACHEDIR.TAG"));
+        }
+    }
+
+    #[test]
     fn low_disk_selects_largest_registered_project_and_preserves_forwarding() {
         const SMALL_BYTES: u64 = 8;
         const LARGE_BYTES: u64 = 32;
@@ -864,11 +924,7 @@ esac
         let clean = calls.lines().nth(CLEAN_CALL_INDEX).unwrap();
         assert_eq!(
             clean,
-            format!(
-                "clean --manifest-path {} --target-dir {}",
-                large.root.join("Cargo.toml").display(),
-                large.root.join("target").display()
-            )
+            format!("clean --target-dir {}", large.root.join("target").display())
         );
         assert_eq!(
             calls.lines().last(),
@@ -1024,6 +1080,7 @@ esac
             fixture.run(&["build"]).unwrap().status.code(),
             Some(FORWARDED_EXIT_CODE)
         );
+        fs::write(other.path().join("CACHEDIR.TAG"), CACHE_TAG).unwrap();
         fs::write(
             other.path().join("artifact"),
             vec![0; REMOTE_ARTIFACT_BYTES as usize],
@@ -1210,7 +1267,7 @@ esac
             .unwrap();
         }
         for fixture in [&old, &current] {
-            fs::remove_dir(fixture.root.join("target")).unwrap();
+            fs::remove_dir_all(fixture.root.join("target")).unwrap();
             let output = Command::new(env!("CARGO"))
                 .args(["build", "--offline"])
                 .current_dir(&fixture.root)
@@ -1266,7 +1323,7 @@ esac
                     "[package]\nname = \"symlink-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
                 )
                 .unwrap();
-                fs::remove_dir(fixture.root.join("target")).unwrap();
+                fs::remove_dir_all(fixture.root.join("target")).unwrap();
                 let output = Command::new(env!("CARGO"))
                     .args(["build", "--offline"])
                     .current_dir(&fixture.root)
@@ -1495,11 +1552,7 @@ esac
         assert_eq!(
             cleans,
             [
-                format!(
-                    "clean --manifest-path {} --target-dir {}",
-                    old.root.join("Cargo.toml").display(),
-                    old.root.join("target").display()
-                ),
+                format!("clean --target-dir {}", old.root.join("target").display()),
                 format!(
                     "clean --target-dir {}",
                     current.root.join("target").display()
@@ -1510,8 +1563,6 @@ esac
     }
     #[test]
     fn current_project_free_space_cleans_current_without_reading_registry() {
-        const LOCAL_FREE_SPACE: &str =
-            "[free_space]\nmin_free_space_gib = 1000000000\nacross_projects = false";
         let fixture = Fixture::with_global(LOCAL_FREE_SPACE).unwrap();
         let directory = fixture.root.join("home/.cargo-target-cleaner");
         fs::create_dir(&directory).unwrap();

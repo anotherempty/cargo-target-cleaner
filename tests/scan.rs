@@ -106,7 +106,7 @@ fn discovers_local_config_and_ignores_build_outputs_and_non_cargo_targets() {
     fs::create_dir_all(&target).unwrap();
     fs::write(
         target.join("CACHEDIR.TAG"),
-        "# This file is a cache directory tag created by cargo.",
+        "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.",
     )
     .unwrap();
     fs::create_dir(project.join(".cargo")).unwrap();
@@ -120,6 +120,13 @@ fn discovers_local_config_and_ignores_build_outputs_and_non_cargo_targets() {
     fixture.project(".git/hidden", PACKAGE);
     fixture.project("broken", "[");
     fixture.project("unrelated", "[settings]");
+    let malformed = fixture.project("malformed", PACKAGE).join(TARGET);
+    fs::remove_file(malformed.join(MARKER)).unwrap();
+    fs::write(
+        malformed.join("CACHEDIR.TAG"),
+        "# This file is a cache directory tag created by cargo.",
+    )
+    .unwrap();
     let unrelated = fixture.project("other", PACKAGE);
     fs::remove_file(unrelated.join(TARGET).join(MARKER)).unwrap();
     assert_eq!(fixture.targets(fixture.home()), [target]);

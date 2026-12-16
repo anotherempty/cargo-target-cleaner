@@ -2,8 +2,8 @@ use std::path::Path;
 
 use super::filesystem::FilesystemId;
 use super::registry::Registry;
-use super::{ByteLimit, CleanTarget, Cleanup, Invocation, PolicyError, Threshold, Workspace};
-use crate::error::{CargoOperation, Error, FileOperation};
+use super::{ByteLimit, CleanTarget, Cleanup, PolicyError, Threshold, Workspace};
+use crate::error::{Error, FileOperation};
 use serde::Deserialize;
 
 pub(super) struct FreeSpacePolicy {
@@ -26,7 +26,6 @@ impl FreeSpacePolicy {
     pub(super) fn apply(
         &self,
         cleanup: &Cleanup,
-        invocation: &Invocation<'_>,
         workspace: &Workspace,
         target: &Path,
     ) -> Result<Option<Registry>, Error> {
@@ -52,19 +51,10 @@ impl FreeSpacePolicy {
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: free space is below minimum; selecting a target to clean");
         match &registry {
-            None => cleanup.clean(
-                invocation.command(CargoOperation::Clean),
-                target,
-                CleanTarget::Explicit,
-            )?,
+            None => cleanup.clean_current(workspace, target)?,
             Some(registry) => {
                 if let Some(project) = registry.heaviest(filesystem) {
-                    let command = if project.is_current(&workspace.workspace_root, target)? {
-                        invocation.command(CargoOperation::Clean)
-                    } else {
-                        project.clean_command()
-                    };
-                    cleanup.clean_project(command, project, filesystem, CleanTarget::Explicit)?;
+                    cleanup.clean_project(project, filesystem, CleanTarget::Tagged)?;
                 }
             }
         }

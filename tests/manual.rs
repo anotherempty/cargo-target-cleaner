@@ -453,16 +453,18 @@ mod tests {
         fs::rename(root.join("target"), &other).unwrap();
         let custom = Fixture::answer(
             command.env("CARGO_TARGET_DIR", &other).spawn().unwrap(),
-            b"\n",
+            CONFIRM,
         );
+        assert!(!custom.status.success(), "{custom:?}");
         assert!(!String::from_utf8_lossy(&custom.stderr).contains(MISSING_TAG_WARNING));
         assert!(other.join("artifact").is_file());
         fs::rename(&other, root.join("target")).unwrap();
         fs::remove_dir_all(root.join("target/debug")).unwrap();
         let unverified = Fixture::answer(
             command.env_remove("CARGO_TARGET_DIR").spawn().unwrap(),
-            b"\n",
+            CONFIRM,
         );
+        assert!(!unverified.status.success(), "{unverified:?}");
         assert!(!String::from_utf8_lossy(&unverified.stderr).contains(MISSING_TAG_WARNING));
         assert!(root.join(ARTIFACT).is_file());
     }
@@ -557,10 +559,120 @@ mod tests {
     }
 
     #[test]
-    fn cargo_failure_keeps_cleaning_the_other_selected_targets() {
+    fn registered_cleanup_ignores_project_manifests_and_compiler_settings() {
         let fixture = Fixture::registered();
-        fs::write(fixture.home().join(LARGEST).join("Cargo.toml"), "[invalid").unwrap();
-        let result = fixture.run(PICK, b"1,2\nyes\n");
+        let root = fixture.home().join(LARGEST);
+        fs::write(root.join("Cargo.toml"), "[invalid").unwrap();
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\nrustc = 'missing-scanned-compiler'",
+        )
+        .unwrap();
+        let result = fixture.run(BIGGEST, CONFIRM);
+        assert!(result.status.success(), "{result:?}");
+        assert!(!fixture.artifact(LARGEST).exists());
+        assert!(fixture.artifact(SMALL).exists());
+    }
+
+    #[test]
+    fn worker_rejects_lost_or_invalid_tags_after_confirmation() {
+        for invalid in [false, true] {
+            let fixture = Fixture::registered();
+            let tag = fixture.home().join(LARGEST).join(TAG);
+            let pending = fixture.preview();
+            if invalid {
+                fs::write(tag, "invalid").unwrap();
+            } else {
+                fs::remove_file(tag).unwrap();
+            }
+            let result = Fixture::answer(pending, CONFIRM);
+            assert!(!result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 1, failed 1"));
+            assert!(fixture.artifact(LARGEST).exists());
+            assert!(!fixture.artifact(SMALL).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_tags_cannot_authorize_cleanup_or_untagged_recovery() {
+        let fixture = Fixture::registered();
+        let tag = fixture.home().join(LARGEST).join(TAG);
+        let outside = fixture.home().join("original-tag");
+        fs::rename(&tag, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &tag).unwrap();
+        let result = fixture.run(BIGGEST, CONFIRM);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("[y/N]"));
+        assert!(fixture.artifact(LARGEST).is_file());
+        assert!(outside.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measurement_failures_affect_status_even_when_no_targets_remain() {
+        use std::os::unix::fs::PermissionsExt;
+        const INACCESSIBLE: u32 = 0;
+        for partial in [false, true] {
+            let fixture = Fixture::registered();
+            let debug = fixture.home().join(LARGEST).join("target/debug");
+            let permissions = fs::metadata(&debug).unwrap().permissions();
+            if !partial {
+                fs::remove_dir_all(fixture.home().join(SMALL)).unwrap();
+            }
+            fs::set_permissions(&debug, fs::Permissions::from_mode(INACCESSIBLE)).unwrap();
+            if fs::read_dir(&debug).is_ok() {
+                fs::set_permissions(&debug, permissions).unwrap();
+                // Privileged runners bypass mode bits.
+                return;
+            }
+            let result = fixture.run(ALL, CONFIRM);
+            fs::set_permissions(&debug, permissions).unwrap();
+            assert!(!result.status.success(), "{result:?}");
+            assert!(fixture.artifact(LARGEST).exists());
+            assert!(!fixture.artifact(SMALL).exists());
+            assert!(!String::from_utf8_lossy(&result.stdout).contains("No registered targets"));
+            if partial {
+                assert!(String::from_utf8_lossy(&result.stderr).contains("Cleaned 1, failed 1"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_failure_keeps_cleaning_the_other_selected_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        const EXECUTABLE_MODE: u32 = 0o755;
+        let fixture = Fixture::registered();
+        let shim = fixture.home().join("cargo");
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+if [ "$3" = "$FAILED_TARGET" ]; then exit 1; fi
+exec "$REAL_CARGO" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        let mut paths = vec![fixture.home().to_owned()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let child = fixture
+            .command(PICK)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("REAL_CARGO", env!("CARGO"))
+            .env(
+                "FAILED_TARGET",
+                fixture
+                    .home()
+                    .join(LARGEST)
+                    .join("target")
+                    .canonicalize()
+                    .unwrap(),
+            )
+            .spawn()
+            .unwrap();
+        let result = Fixture::answer(child, b"1,2\nyes\n");
         assert!(!result.status.success(), "{result:?}");
         let diagnostics = String::from_utf8_lossy(&result.stderr);
         assert!(diagnostics.contains("cargo clean failed"), "{diagnostics}");

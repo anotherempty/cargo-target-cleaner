@@ -131,13 +131,7 @@ impl Scan {
         {
             return Ok(true);
         }
-        let tag = target.join(Project::CACHE_TAG);
-        if !Project::file_type(&tag)?.is_some_and(|kind| kind.is_file()) {
-            return Ok(false);
-        }
-        let contents = fs::read_to_string(&tag)
-            .map_err(|source| Error::file(FileOperation::Read, &tag, source))?;
-        Ok(contents.contains("cache directory tag created by cargo"))
+        Project::has_cargo_tag(target)
     }
 
     fn is_manifest(path: &Path) -> Result<bool, Error> {

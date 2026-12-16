@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use super::CleanTarget;
 use super::filesystem::FilesystemId;
 use super::supervisor::Cancellation;
 
@@ -32,7 +32,7 @@ impl Registry {
         Ok(registry)
     }
 
-    fn directory() -> Result<PathBuf, Error> {
+    pub(super) fn directory() -> Result<PathBuf, Error> {
         let home = std::env::var_os(Self::HOME_ENV)
             .filter(|home| !home.is_empty())
             .ok_or(Error::MissingRegistryHome)?;
@@ -167,7 +167,7 @@ impl Registry {
         );
         let mut largest = None;
         for project in projects {
-            let size = match project.eligible_size(filesystem) {
+            let size = match project.automatic_size(filesystem) {
                 Ok(Some(size)) => size,
                 Ok(None) => continue,
                 Err(error) => {
@@ -221,8 +221,9 @@ impl Project {
     pub(super) const RUSTC_INFO: &str = ".rustc_info.json";
     pub(super) const GIT_MARKER: &str = ".git";
     pub(super) const CACHE_TAG: &str = "CACHEDIR.TAG";
-    pub(super) const NEW_CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
-        # This file is a cache directory tag created by cargo-target-cleaner.\n";
+    const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    const CACHE_COMMENT: &[u8] =
+        b"\n# This file is a cache directory tag created by cargo-target-cleaner.\n";
     const BUILD_PROFILES: [&str; 2] = ["debug", "release"];
     // Cargo writes a short text marker. Never buffer an arbitrary artifact.
     const MAX_TAG_BYTES: u64 = 4096;
@@ -262,22 +263,25 @@ impl Project {
         Ok(())
     }
 
-    // A scan marker alone is insufficient to authorize a full workspace clean.
-    // Check each component without following links into other directories.
-    pub(super) fn is_untagged_workspace_target(
-        &self,
-        cancellation: &Cancellation,
-    ) -> Result<bool, Error> {
+    pub(super) fn manual_mode(&self, cancellation: &Cancellation) -> Result<CleanTarget, Error> {
+        if Self::cache_tag(&self.target)?.is_some() {
+            return Ok(CleanTarget::Tagged);
+        }
+        self.verify_untagged(cancellation)?;
+        Ok(CleanTarget::UntaggedWorkspace)
+    }
+
+    // Only the confirmed manual recovery path can proceed without a tag.
+    fn verify_untagged(&self, cancellation: &Cancellation) -> Result<(), Error> {
         if self.target != self.workspace.join(Self::DEFAULT_TARGET)
             || !Self::file_type(&self.target)?.is_some_and(|kind| kind.is_dir())
-            || Self::file_type(&self.target.join(Self::CACHE_TAG))?.is_some()
         {
-            return Ok(false);
+            return Err(Error::InvalidCacheTag(self.target.clone()));
         }
         self.check_for_projects(cancellation)?;
         if !Self::file_type(&self.target.join(Self::RUSTC_INFO))?.is_some_and(|kind| kind.is_file())
         {
-            return Ok(false);
+            return Err(Error::InvalidCacheTag(self.target.clone()));
         }
         for profile in Self::BUILD_PROFILES {
             let directory = self.target.join(profile);
@@ -287,27 +291,76 @@ impl Project {
                 && Self::file_type(&directory.join(".cargo-lock"))?
                     .is_some_and(|kind| kind.is_file())
             {
-                return Ok(true);
+                return Ok(());
             }
         }
-        Ok(false)
+        Err(Error::InvalidCacheTag(self.target.clone()))
     }
 
-    pub(super) fn cache_tag(&self) -> Result<Option<Vec<u8>>, Error> {
-        let path = self.target.join(Self::CACHE_TAG);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() && metadata.len() <= Self::MAX_TAG_BYTES => {
-                fs::read(&path)
-                    .map(Some)
-                    .map_err(|source| Error::file(FileOperation::Read, &path, source))
+    // Reject malformed and non-regular markers, including dangling symlinks.
+    // Only a missing marker can qualify for untagged recovery.
+    fn cache_tag(target: &Path) -> Result<Option<Vec<u8>>, Error> {
+        let path = target.join(Self::CACHE_TAG);
+        let Some(kind) = Self::file_type(&path)? else {
+            return Ok(None);
+        };
+        if !kind.is_file() {
+            return Err(Error::InvalidCacheTag(target.to_owned()));
+        }
+        let mut contents = Vec::new();
+        fs::File::open(&path)
+            .and_then(|file| {
+                file.take(Self::MAX_TAG_BYTES + 1)
+                    .read_to_end(&mut contents)
+            })
+            .map_err(|source| Error::file(FileOperation::Read, &path, source))?;
+        if contents.len() as u64 > Self::MAX_TAG_BYTES
+            || !contents
+                .strip_prefix(Self::CACHE_SIGNATURE)
+                .is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n")
+                })
+        {
+            return Err(Error::InvalidCacheTag(target.to_owned()));
+        }
+        Ok(Some(contents))
+    }
+
+    pub(super) fn has_cargo_tag(target: &Path) -> Result<bool, Error> {
+        const CARGO_COMMENT: &[u8] = b"cache directory tag created by cargo";
+        Ok(Self::cache_tag(target)?.is_some_and(|tag| {
+            tag.windows(CARGO_COMMENT.len())
+                .any(|part| part == CARGO_COMMENT)
+        }))
+    }
+
+    fn automatic_size(&self, filesystem: FilesystemId) -> Result<Option<u64>, Error> {
+        if self.revalidate()? != Some(filesystem) || Self::cache_tag(&self.target)?.is_none() {
+            return Ok(None);
+        }
+        self.measured_size().map(Some)
+    }
+
+    pub(super) fn validate_cleanup(
+        &self,
+        filesystem: FilesystemId,
+        mode: CleanTarget,
+        cancellation: &Cancellation,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if self.revalidate()? != Some(filesystem) {
+            return Err(Error::RegistrationChanged(self.target.clone()));
+        }
+        match (mode, Self::cache_tag(&self.target)?) {
+            (CleanTarget::Tagged, Some(tag)) => Ok(Some(tag)),
+            (CleanTarget::UntaggedWorkspace, None) => {
+                self.verify_untagged(cancellation)?;
+                Ok(None)
             }
-            Ok(_) => Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(Error::file(FileOperation::Inspect, &path, source)),
+            _ => Err(Error::InvalidCacheTag(self.target.clone())),
         }
     }
 
-    pub(super) fn restore_target(&self, tag: Option<&[u8]>) -> Result<(), Error> {
+    pub(super) fn restore_target(&self, tag: Option<&[u8]>, cleaned: bool) -> Result<(), Error> {
         match fs::create_dir(&self.target) {
             Ok(()) => {}
             // Never install a marker into an existing or partially cleaned target.
@@ -318,10 +371,16 @@ impl Project {
             }
             Err(source) => return Err(Error::file(FileOperation::Create, &self.target, source)),
         }
-        if let Some(contents) = tag {
+        if cleaned || tag.is_some() {
             let path = self.target.join(Self::CACHE_TAG);
             fs::File::create_new(&path)
-                .and_then(|mut file| file.write_all(contents))
+                .and_then(|mut file| match tag {
+                    Some(contents) => file.write_all(contents),
+                    None => {
+                        file.write_all(Self::CACHE_SIGNATURE)?;
+                        file.write_all(Self::CACHE_COMMENT)
+                    }
+                })
                 .map_err(|source| Error::file(FileOperation::Write, &path, source))?;
         }
         Ok(())
@@ -345,8 +404,12 @@ impl Project {
         if self.revalidate()? != Some(filesystem) {
             return Ok(None);
         }
+        self.measured_size().map(Some)
+    }
+
+    fn measured_size(&self) -> Result<u64, Error> {
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, target = %self.target.display(), "cargo-target-cleaner: measuring registered target");
-        Self::target_size(&self.target, None).map(Some)
+        Self::target_size(&self.target, None)
     }
 
     pub(super) fn resolve(workspace: &Path, target: &Path) -> Result<Option<Self>, Error> {
@@ -386,16 +449,6 @@ impl Project {
 
     pub(super) fn is_current(&self, workspace: &Path, target: &Path) -> Result<bool, Error> {
         Ok(Self::resolve(workspace, target)?.as_ref() == Some(self))
-    }
-
-    pub(super) fn clean_command(&self) -> Command {
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(&self.workspace)
-            .arg("clean")
-            .arg("--manifest-path")
-            .arg(self.workspace.join(Self::MANIFEST_FILE_NAME));
-        command
     }
 
     pub(super) fn target_size(root: &Path, stop_after: Option<u64>) -> Result<u64, Error> {

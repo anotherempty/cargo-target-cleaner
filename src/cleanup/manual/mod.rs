@@ -2,7 +2,7 @@ mod menu;
 
 use std::collections::HashSet;
 use std::io;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ use super::lock::CleanupLock;
 use super::registry::{Project, Registry};
 use super::supervisor::{Cancellation, Supervisor};
 use super::{CleanTarget, Cleanup, Invocation};
-use crate::error::{CargoOperation, Error, FileOperation};
+use crate::error::{Error, FileOperation};
 use menu::Menu;
 pub(crate) use menu::PathOptions;
 
@@ -50,7 +50,7 @@ impl Target {
     }
 
     fn current() -> Result<Option<Self>, Error> {
-        let workspace = Invocation::default().workspace()?;
+        let workspace = Invocation::default().workspace(None)?;
         let Some(project) =
             Project::resolve(&workspace.workspace_root, &workspace.target_directory)?
         else {
@@ -64,23 +64,26 @@ impl Target {
             project,
             filesystem,
             bytes,
-            mode: CleanTarget::Explicit,
+            mode: CleanTarget::Tagged,
         }))
     }
 
-    fn command(&self, registry: Option<&Registry>) -> Result<Command, Error> {
+    fn revalidate(
+        &self,
+        registry: Option<&Registry>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
         if let Some(registry) = registry {
             if registry.contains(self.filesystem, &self.project) {
-                return Ok(self.project.clean_command());
+                return Ok(());
             }
         } else {
-            let invocation = Invocation::default();
-            let workspace = invocation.workspace()?;
+            let workspace = Invocation::default().workspace(Some(cancellation))?;
             if self
                 .project
                 .is_current(&workspace.workspace_root, &workspace.target_directory)?
             {
-                return Ok(invocation.command(CargoOperation::Clean));
+                return Ok(());
             }
         }
         Err(Error::RegistrationChanged(self.project.target().to_owned()))
@@ -103,12 +106,10 @@ pub(crate) struct Manual {
 impl Manual {
     fn inspect_selected(&mut self) {
         let cancellation = Cancellation::default();
-        self.targets.retain_mut(|target| {
-            match target.project.is_untagged_workspace_target(&cancellation) {
-                Ok(untagged) => {
-                    if untagged {
-                        target.mode = CleanTarget::UntaggedWorkspace;
-                    }
+        self.targets
+            .retain_mut(|target| match target.project.manual_mode(&cancellation) {
+                Ok(mode) => {
+                    target.mode = mode;
                     true
                 }
                 Err(error) => {
@@ -116,8 +117,7 @@ impl Manual {
                     tracing::error!("Skipping {:?}: {error}", target.project.target());
                     false
                 }
-            }
-        });
+            });
     }
 
     // A target's measured size already includes every nested target. Only
@@ -164,6 +164,7 @@ impl Manual {
     fn registered() -> Result<Self, Error> {
         let registry = Registry::load()?;
         let total = registry.len();
+        let mut failed_inspections = 0;
         let mut targets = Vec::with_capacity(total);
         for (index, (filesystem, project)) in registry.into_projects().enumerate() {
             match Menu::measuring(project.workspace(), index + 1, total, || {
@@ -173,11 +174,14 @@ impl Manual {
                     project,
                     filesystem,
                     bytes,
-                    mode: CleanTarget::Explicit,
+                    mode: CleanTarget::Tagged,
                 }),
                 Ok(None) => {}
                 Err(error @ Error::Output(_)) => return Err(error),
-                Err(error) => project.warn_inaccessible(&error),
+                Err(error) => {
+                    failed_inspections += 1;
+                    project.warn_inaccessible(&error);
+                }
             }
         }
         targets.sort_unstable_by(|a, b| {
@@ -188,8 +192,16 @@ impl Manual {
         Ok(Self {
             source: Source::Registry,
             targets,
-            failed_inspections: 0,
+            failed_inspections,
         })
+    }
+
+    fn status(&self) -> ExitCode {
+        if self.failed_inspections == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 
     pub(crate) fn list(paths: PathOptions) -> Result<ExitCode, Error> {
@@ -208,6 +220,9 @@ impl Manual {
             _ => Self::registered()?,
         };
         if selection.targets.is_empty() {
+            if selection.failed_inspections != 0 {
+                return Ok(ExitCode::FAILURE);
+            }
             match selection.source {
                 Source::Current => tracing::info!("No target directory exists for this workspace."),
                 Source::Registry => Menu::show(&selection.targets, paths)?,
@@ -221,14 +236,17 @@ impl Manual {
             match target.is_empty() {
                 Ok(empty) => !empty,
                 Err(error) => {
+                    selection.failed_inspections += 1;
                     target.project.warn_inaccessible(&error);
                     false
                 }
             }
         });
         if selection.targets.is_empty() {
-            tracing::info!("No build artifacts to clean.");
-            return Ok(ExitCode::SUCCESS);
+            if selection.failed_inspections == 0 {
+                tracing::info!("No build artifacts to clean.");
+            }
+            return Ok(selection.status());
         }
         match mode {
             None => selection.targets = Menu::choose(selection.targets, paths)?,
@@ -242,11 +260,7 @@ impl Manual {
         }
         if selection.targets.is_empty() || !Menu::confirm(&selection.targets, paths)? {
             tracing::info!("Cleanup cancelled.");
-            return Ok(if selection.failed_inspections == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
+            return Ok(selection.status());
         }
         let mut request = serde_json::to_vec(&selection).map_err(Error::SelectionTransfer)?;
         request.push(b'\n');
@@ -272,9 +286,11 @@ impl Manual {
         let mut failed = selection.failed_inspections;
         for target in selection.targets {
             cleanup.cancellation.check()?;
-            let result = target.command(registry.as_ref()).and_then(|command| {
-                cleanup.clean_project(command, &target.project, target.filesystem, target.mode)
-            });
+            let result = target
+                .revalidate(registry.as_ref(), &cleanup.cancellation)
+                .and_then(|()| {
+                    cleanup.clean_project(&target.project, target.filesystem, target.mode)
+                });
             match result {
                 Ok(()) => cleaned += 1,
                 Err(Error::CleanupCancelled) => return Err(Error::CleanupCancelled),

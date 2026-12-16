@@ -46,12 +46,22 @@ pub enum Error {
     RegistrationChanged(PathBuf),
     #[error("refusing to clean an untagged target containing project files at {}", .0.display())]
     ProjectInTarget(PathBuf),
+    #[error("missing or invalid CACHEDIR.TAG in {}", .0.display())]
+    InvalidCacheTag(PathBuf),
     #[error("cannot safely use {} as a literal Cargo build directory", .0.display())]
     InvalidBuildDirectory(PathBuf),
-    #[error("cargo clean exceeded its timeout of {0:?} and was terminated")]
-    CleanTimeout(std::time::Duration),
-    #[error("failed to wait for cargo clean: {0}")]
-    CleanWait(#[source] io::Error),
+    #[error("cargo {operation} exceeded its timeout of {timeout:?} and was terminated")]
+    CargoTimeout {
+        operation: CargoOperation,
+        timeout: std::time::Duration,
+    },
+    #[error("failed to wait for cargo {operation}: {source}")]
+    CargoWait {
+        operation: CargoOperation,
+        source: io::Error,
+    },
+    #[error("failed to capture cargo metadata output: {0}")]
+    MetadataOutput(#[source] io::Error),
     #[error("cargo metadata failed ({status}): {}", String::from_utf8_lossy(stderr).trim())]
     MetadataFailed { status: ExitStatus, stderr: Vec<u8> },
     #[error("parse cargo metadata: {0}")]
