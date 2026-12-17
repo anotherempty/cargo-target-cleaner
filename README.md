@@ -3,12 +3,13 @@
 A Cargo wrapper that automatically frees disk space before build commands. It runs
 `cargo clean` when a target exceeds its size limit or free disk space falls below
 its minimum, then forwards your command to Cargo.
-You can also inspect and clean existing targets manually without shell integration.
+You can also [inspect and clean targets manually](#manual-cleanup) without
+running `init` or changing your shell configuration.
 
 ## Setup
 
-Requires Cargo and a supported shell. Install a prebuilt binary for Linux or macOS (x86_64 or
-ARM64) using [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
+Install a prebuilt binary for Linux or macOS (x86_64 or ARM64) using
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
 cargo binstall --git https://github.com/anotherempty/cargo-target-cleaner cargo-target-cleaner
@@ -20,15 +21,23 @@ Or use the shell installer:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/anotherempty/cargo-target-cleaner/releases/latest/download/cargo-target-cleaner-installer.sh | sh
 ```
 
-Ensure Cargo and `cargo-target-cleaner` are on `PATH`, then run
+### Automatic cleanup
+
+Automatic cleanup uses a shim, an executable named `cargo` that runs cleanup
+checks before forwarding your command to the original Cargo. Any shell, script
+or IDE can use it when the shim comes first on `PATH`.
+
+To install the shim and configure a [supported shell](#shell-startup-files),
+make sure Cargo and `cargo-target-cleaner` are on `PATH`, then run
 
 ```sh
 cargo-target-cleaner init
 ```
 
-Setup installs a `cargo` executable in `~/.cargo-target-cleaner/bin`, adds that
-directory to the front of your shell's `PATH` and creates the global cleanup
-config if missing. It leaves the original Cargo installation in place.
+`init` installs the shim in `~/.cargo-target-cleaner/bin` and updates your
+shell's startup files to put that directory first on `PATH`. It creates the
+global cleanup config if missing and leaves the original Cargo installation
+in place.
 
 Start a new session. In Bash or Zsh, `command -v cargo` should show the shim.
 If an alias, shell function or toolchain manager takes precedence, remove the
@@ -36,7 +45,6 @@ conflict or prepend the shim directory after the toolchain manager starts.
 
 ### Scripts, IDEs and agents
 
-Any process that looks up `cargo` on the configured `PATH` uses the shim.
 Restart existing tools from the new session so they inherit the updated path.
 A noninteractive Bash process skips normal startup files. If a job or launcher
 sets its own environment, prepend the directory there. For example, in a Unix
@@ -55,12 +63,12 @@ rustup and mise proxy names. Cargo and its children inherit
 `PATH`, the shim forwards nested Cargo commands without starting another
 cleanup pass.
 
-### Shell configuration
+### Shell startup files
 
-`init` detects the login shell from `SHELL`. If unset, it defaults to Bash on
-Unix and PowerShell on Windows. To select a shell explicitly or configure
-additional shells, run `cargo-target-cleaner init zsh` with the appropriate
-argument from the table.
+`init` uses `SHELL` to choose which startup files to edit. If unset, it
+defaults to Bash on Unix and PowerShell on Windows. To select a shell
+explicitly, pass its name, for example `cargo-target-cleaner init zsh`.
+Run `init` again for each additional shell. They all use the same shim.
 
 | Shell | Argument | Files updated for PATH |
 | --- | --- | --- |
@@ -81,7 +89,9 @@ On Windows, build from source, set `HOME` to your user directory and install
 the cleaner on the same volume as `HOME` for the `cargo.exe` hard link.
 Clink updates interactive Cmd sessions. Batch jobs can inherit that environment.
 
-Run `cargo-target-cleaner uninstall` to remove all configured PATH entries
+### Removing or refreshing the shim
+
+Run `cargo-target-cleaner uninstall` to remove all configured `PATH` entries
 and the shim, then start a new session. To remove one shell's setup, pass
 its name, for example `cargo-target-cleaner uninstall bash`. The shim remains
 until the last shell is removed. If Bash and Zsh share a profile, the PATH
