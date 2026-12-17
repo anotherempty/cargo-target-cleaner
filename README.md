@@ -132,9 +132,10 @@ max_target_size_gib = 10
 verbose = true
 ```
 
-The nearest project configuration determines the size limit instead of the global
-configuration; an empty file disables size-based cleanup. `verbose` inherits the
-global setting when omitted.
+The cleaner searches upward from the current directory or, when you specify a
+manifest, from its resolved directory. The nearest project configuration sets
+the size limit. An empty file disables size-based cleanup. `verbose` inherits
+the global setting when omitted.
 `[free_space]` is global-only and cannot be set or disabled by a project config.
 
 ## Manual cleanup
@@ -228,7 +229,10 @@ cleanup is enabled.**
    It coordinates cleaners; it does not protect active builds from later cleanup.
    Before `build`, `check`, `test`, `run`, `bench`, `doc`, `clippy`, `rustc`, or
    `rustdoc`, the wrapper asks Cargo for the workspace and target directory.
-   Standard single-letter aliases are supported; other commands pass through.
+   Standard single-letter aliases are supported. Other commands, help requests
+   and options the wrapper cannot parse pass through without cleanup. For
+   `cargo run`, the first program argument ends Cargo option parsing. Later
+   arguments cannot change which target the cleaner selects.
 2. With cross-project cleanup enabled, existing targets are recorded in
    `~/.cargo-target-cleaner/projects.toml`, grouped by target filesystem. Projects are
    discovered as you use the wrapper, without scanning your disk. Each registry
@@ -244,7 +248,10 @@ cleanup is enabled.**
    at most one target directory. Automatic cleanup requires a regular
    `CACHEDIR.TAG` of at most 4 KiB with a valid signature. The cleaner skips targets
    without a valid tag when choosing the largest target and verifies the tag again
-   before cleaning.
+   before cleaning. Registered targets nested inside the selected directory
+   must also have valid tags and be on the same filesystem. Even with
+   cross-project cleanup disabled, the cleaner checks existing registrations
+   before deleting a nonempty target. If that check fails, it skips cleanup.
    Cleanup removes **all Cargo artifacts in the selected target**, including other
    profiles or projects sharing it.
 4. Each `cargo clean` runs in a temporary workspace under `~/.cargo-target-cleaner`

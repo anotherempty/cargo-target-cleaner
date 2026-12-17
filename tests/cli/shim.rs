@@ -121,14 +121,17 @@ fn noninteractive_bash_and_subprocesses_inherit_the_shim() {
     );
     fixture.run(fixture.command("bash").args(["-ic", "env cargo build"]));
     let path = env::join_paths([&fixture.shim, &fixture.shim, &fixture.bin]).unwrap();
-    let output =
-        fixture.run(
-            fixture
-                .command("cargo")
-                .env("PATH", path)
-                .args(["build", "", "two words"]),
-        );
-    assert_eq!(output.stdout, b"build\0\0two words\0");
+    let output = fixture.run(fixture.command("cargo").env("PATH", path).args([
+        "build",
+        "--features",
+        "",
+        "--features",
+        "two words",
+    ]));
+    assert_eq!(
+        output.stdout,
+        b"build\0--features\0\0--features\0two words\0"
+    );
     fixture.configure(&["uninstall"]);
     assert!(!fixture.shim.join("cargo").is_symlink());
     assert_eq!(
