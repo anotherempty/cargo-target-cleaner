@@ -12,6 +12,7 @@ use super::lock::CleanupLock;
 use super::supervisor::Cancellation;
 
 use crate::error::{Error, FileOperation};
+use crate::shim::CargoShim;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +45,15 @@ impl Registry {
         Ok(Self::read(&Self::directory()?.join(Self::FILE_NAME))?.refresh())
     }
 
+    pub(super) fn load_nested(parent: &Project) -> Result<Self, Error> {
+        let mut registry = Self::read(&Self::directory()?.join(Self::FILE_NAME))?;
+        // A local clean should not probe unrelated workspaces or mounted disks.
+        for projects in registry.filesystems.values_mut() {
+            projects.retain(|project| project.is_nested_in(parent));
+        }
+        Ok(registry.refresh())
+    }
+
     pub(super) fn into_projects(self) -> impl Iterator<Item = (FilesystemId, Project)> {
         self.filesystems
             .into_iter()
@@ -60,9 +70,25 @@ impl Registry {
         &'a self,
         parent: &'a Project,
     ) -> impl Iterator<Item = &'a Project> {
-        self.filesystems.values().flatten().filter(move |project| {
-            project.target != parent.target && project.target.starts_with(&parent.target)
-        })
+        self.filesystems
+            .values()
+            .flatten()
+            .filter(move |project| project.is_nested_in(parent))
+    }
+
+    // Cargo removes the entire tree. A parent's tag cannot authorize deleting
+    // a separately registered target with a missing tag or changed identity.
+    pub(super) fn validate_nested(
+        &self,
+        parent: &Project,
+        filesystem: FilesystemId,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        for nested in self.nested_in(parent) {
+            cancellation.check()?;
+            nested.validate_cleanup(filesystem, CleanTarget::Tagged, cancellation)?;
+        }
+        Ok(())
     }
 
     fn read(path: &Path) -> Result<Self, Error> {
@@ -164,7 +190,11 @@ impl Registry {
             .push(project);
     }
 
-    pub(super) fn heaviest(&self, filesystem: FilesystemId) -> Option<&Project> {
+    pub(super) fn heaviest(
+        &self,
+        filesystem: FilesystemId,
+        cancellation: &Cancellation,
+    ) -> Result<Option<&Project>, Error> {
         let projects = self
             .filesystems
             .get(&filesystem)
@@ -175,11 +205,20 @@ impl Registry {
             projects = projects.len(),
             "cargo-target-cleaner: scanning registered targets for the largest"
         );
+        let cleaner = CargoShim::cleaner_path()?;
         let mut largest = None;
         for project in projects {
-            let size = match project.automatic_size(filesystem) {
+            cancellation.check()?;
+            if project.contains_cleaner(&cleaner) {
+                continue;
+            }
+            let size = match self
+                .validate_nested(project, filesystem, cancellation)
+                .and_then(|()| project.automatic_size(filesystem))
+            {
                 Ok(Some(size)) => size,
                 Ok(None) => continue,
+                Err(Error::CleanupCancelled) => return Err(Error::CleanupCancelled),
                 Err(error) => {
                     project.warn_inaccessible(&error);
                     continue;
@@ -197,7 +236,7 @@ impl Registry {
                 "cargo-target-cleaner: no eligible registered targets; skipping free-space cleanup"
             );
         }
-        largest.map(|(project, _)| project)
+        Ok(largest.map(|(project, _)| project))
     }
 }
 
@@ -466,6 +505,18 @@ impl Project {
 
     pub(super) fn target(&self) -> &Path {
         &self.target
+    }
+
+    pub(super) fn contains_cleaner(&self, cleaner: &Path) -> bool {
+        if cleaner.starts_with(&self.target) {
+            tracing::warn!(target = %self.target.display(), "cargo-target-cleaner: skipping automatic cleanup of the target containing the running cleaner");
+            return true;
+        }
+        false
+    }
+
+    fn is_nested_in(&self, parent: &Self) -> bool {
+        self.target != parent.target && self.target.starts_with(&parent.target)
     }
 
     pub(super) fn workspace(&self) -> &Path {

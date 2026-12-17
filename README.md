@@ -20,39 +20,80 @@ Or use the shell installer:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/anotherempty/cargo-target-cleaner/releases/latest/download/cargo-target-cleaner-installer.sh | sh
 ```
 
-Ensure `$CARGO_HOME/bin` (normally `~/.cargo/bin`) is on `PATH`, then run:
+Ensure Cargo and `cargo-target-cleaner` are on `PATH`, then run
 
 ```sh
-cargo-target-cleaner init zsh
+cargo-target-cleaner init
 ```
 
-Replace `zsh` with the argument for your shell from the table below, then open a
-new session:
+Setup installs a `cargo` executable in `~/.cargo-target-cleaner/bin`, adds that
+directory to the front of your shell's `PATH` and creates the global cleanup
+config if missing. It leaves the original Cargo installation in place.
 
-| Shell | Argument | Integration file |
+Start a new session. In Bash or Zsh, `command -v cargo` should show the shim.
+If an alias, shell function or toolchain manager takes precedence, remove the
+conflict or prepend the shim directory after the toolchain manager starts.
+
+### Scripts, IDEs and agents
+
+Any process that looks up `cargo` on the configured `PATH` uses the shim.
+Restart existing tools from the new session so they inherit the updated path.
+A noninteractive Bash process skips normal startup files. If a job or launcher
+sets its own environment, prepend the directory there. For example, in a Unix
+shell script after setup, use
+
+```sh
+export PATH="$HOME/.cargo-target-cleaner/bin:$PATH"
+cargo build
+```
+
+Tools that use an absolute Cargo path bypass `PATH` lookup. Configure those
+tools to run the shim directly and keep the original Cargo on `PATH`.
+The shim skips itself and runs the first executable Cargo on `PATH`, preserving
+rustup and mise proxy names. Cargo and its children inherit
+`CARGO_TARGET_CLEANER_ACTIVE=1`. If a child shell puts the shim back on
+`PATH`, the shim forwards nested Cargo commands without starting another
+cleanup pass.
+
+### Shell configuration
+
+`init` detects the login shell from `SHELL`. If unset, it defaults to Bash on
+Unix and PowerShell on Windows. To select a shell explicitly or configure
+additional shells, run `cargo-target-cleaner init zsh` with the appropriate
+argument from the table.
+
+| Shell | Argument | Files updated for PATH |
 | --- | --- | --- |
-| Bash | `bash` | `~/.bashrc` |
+| Bash | `bash` | `~/.bashrc` and the first existing file among `~/.bash_profile`, `~/.bash_login` and `~/.profile`, defaulting to `~/.profile` |
 | Cmd + Clink 1.6.11+ | `cmd` | `%CLINK_PROFILE%/cargo-target-cleaner.lua`, otherwise `%LOCALAPPDATA%/clink/cargo-target-cleaner.lua` |
 | Elvish 0.21+ | `elvish` | `<config>/elvish/rc.elv` |
 | Fish | `fish` | `<config>/fish/conf.d/cargo-target-cleaner.fish` |
 | Ion | `ion` | `<config>/ion/initrc` |
 | Nushell | `nu` | `<config>/nushell/config.nu` |
-| PowerShell 7.3+ | `powershell` | `$PROFILE.CurrentUserAllHosts` and adjacent `cargo-target-cleaner.ps1`, located using `pwsh` |
+| PowerShell 7.3+ | `powershell` | `$PROFILE.CurrentUserAllHosts`, located using `pwsh` |
 | Tcsh | `tcsh` | `~/.tcshrc`, or existing `~/.cshrc` if `.tcshrc` is absent |
 | Xonsh | `xonsh` | `~/.xonshrc` |
-| Zsh | `zsh` | `$ZDOTDIR/.zshrc`, otherwise `~/.zshrc` |
+| Zsh | `zsh` | `.zshenv` and `.zshrc` in `$ZDOTDIR` or your home directory |
 
 `<config>` uses `XDG_CONFIG_HOME` when set, otherwise `~/.config` on Unix or
 `%APPDATA%` on Windows. Nushell defaults to `~/Library/Application Support` on macOS.
-Bash login profiles must source `.bashrc`. Cmd integration applies to interactive
-commands, not batch scripts. On Windows, build from source and set `HOME` to your
-user directory; prebuilt Windows distributions are not yet provided.
+On Windows, build from source, set `HOME` to your user directory and install
+the cleaner on the same volume as `HOME` for the `cargo.exe` hard link.
+Clink updates interactive Cmd sessions. Batch jobs can inherit that environment.
 
-Setup preserves the rest of your shell configuration and creates the default global
-cleanup config if missing. Existing `cargo` functions or aliases may be replaced; remove conflicting
-aliases in Bash, Zsh, or PowerShell first. IDEs invoking Cargo directly are unaffected.
-To remove integration, run `cargo-target-cleaner uninstall <shell>` and open a new session.
-The binary and cleanup configs remain installed.
+Run `cargo-target-cleaner uninstall` to remove all configured PATH entries
+and the shim, then start a new session. To remove one shell's setup, pass
+its name, for example `cargo-target-cleaner uninstall bash`. The shim remains
+until the last shell is removed. If Bash and Zsh share a profile, the PATH
+block stays until both shells are removed. Setup records the edited file paths
+in `~/.cargo-target-cleaner/shells.json`. Setup and uninstall share a lock at
+`~/.cargo-target-cleaner/setup.lock`. Uninstall keeps the cleaner binary,
+cleanup configuration and project registry.
+
+If you move or replace the cleaner binary, run `cargo-target-cleaner init`
+again to refresh the shim. A second link at `~/.cargo-target-cleaner/shim-owner`
+identifies the previous installation. Setup and uninstall refuse to replace or
+delete a different Cargo executable at the shim path.
 
 ## Configuration
 
@@ -86,9 +127,11 @@ max_target_size_gib = 10
 verbose = true
 ```
 
-The nearest project configuration determines the size limit instead of the global
-configuration; an empty file disables size-based cleanup. `verbose` inherits the
-global setting when omitted.
+The cleaner searches upward from the current directory or, when you specify a
+manifest, from its resolved directory. Like Cargo, the cleaner resolves `..`
+in the manifest path before following symlinks. The nearest project configuration
+sets the size limit. An empty file disables size-based cleanup. `verbose`
+inherits the global setting when omitted.
 `[free_space]` is global-only and cannot be set or disabled by a project config.
 
 ## Manual cleanup
@@ -182,7 +225,10 @@ cleanup is enabled.**
    It coordinates cleaners; it does not protect active builds from later cleanup.
    Before `build`, `check`, `test`, `run`, `bench`, `doc`, `clippy`, `rustc`, or
    `rustdoc`, the wrapper asks Cargo for the workspace and target directory.
-   Standard single-letter aliases are supported; other commands pass through.
+   Standard single-letter aliases are supported. Other commands, help requests
+   and options the wrapper cannot parse pass through without cleanup. For
+   `cargo run`, the first program argument ends Cargo option parsing. Later
+   arguments cannot change which target the cleaner selects.
 2. With cross-project cleanup enabled, existing targets are recorded in
    `~/.cargo-target-cleaner/projects.toml`, grouped by target filesystem. Projects are
    discovered as you use the wrapper, without scanning your disk. Each registry
@@ -195,10 +241,14 @@ cleanup is enabled.**
    and saved atomically. Inaccessible registered projects are skipped with a warning
    and retained for a later attempt. Failed cleanup leaves the registry unchanged.
 3. The free-space policy runs first, then the target-size policy. Each policy cleans
-   at most one target directory. Automatic cleanup requires a regular
+   at most one target directory. Automatic cleanup skips any target containing
+   the running cleaner executable. Other targets require a regular
    `CACHEDIR.TAG` of at most 4 KiB with a valid signature. The cleaner skips targets
    without a valid tag when choosing the largest target and verifies the tag again
-   before cleaning.
+   before cleaning. Registered targets nested inside the selected directory
+   must also have valid tags and be on the same filesystem. Even with
+   cross-project cleanup disabled, the cleaner checks existing registrations
+   before deleting a nonempty target. If that check fails, it skips cleanup.
    Cleanup removes **all Cargo artifacts in the selected target**, including other
    profiles or projects sharing it.
 4. Each `cargo clean` runs in a temporary workspace under `~/.cargo-target-cleaner`

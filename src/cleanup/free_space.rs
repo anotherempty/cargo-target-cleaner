@@ -51,10 +51,15 @@ impl FreeSpacePolicy {
         }
         tracing::info!(target: crate::diagnostics::Diagnostics::PROGRESS_TARGET, "cargo-target-cleaner: free space is below minimum; selecting a target to clean");
         match &registry {
-            None => cleanup.clean_current(workspace, target)?,
+            None => cleanup.clean_current(workspace, target, None)?,
             Some(registry) => {
-                if let Some(project) = registry.heaviest(filesystem) {
-                    cleanup.clean_project(project, filesystem, CleanTarget::Tagged)?;
+                if let Some(project) = registry.heaviest(filesystem, &cleanup.cancellation)? {
+                    cleanup.clean_project(
+                        project,
+                        filesystem,
+                        CleanTarget::Tagged,
+                        Some(registry),
+                    )?;
                 }
             }
         }

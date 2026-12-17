@@ -11,6 +11,21 @@ pub enum Error {
         path: PathBuf,
         source: io::Error,
     },
+    #[error("expected an absolute shell profile path, got {}", .0.display())]
+    RelativeProfile(PathBuf),
+    #[error("invalid shell profile data for {}: {source}", path.display())]
+    ShellProfiles {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("cannot locate the cleaner executable: {0}")]
+    CurrentExecutable(#[source] io::Error),
+    #[error("refusing to replace or remove an unrelated executable at {}", .0.display())]
+    ShimConflict(PathBuf),
+    #[error("no Cargo executable found on PATH outside the cleaner shim")]
+    MissingCargo,
+    #[error("cannot construct Cargo search path: {0}")]
+    CargoPath(#[source] std::env::JoinPathsError),
     #[error("read current directory: {0}")]
     CurrentDirectory(#[source] io::Error),
     #[error("failed to write output: {0}")]
@@ -96,8 +111,8 @@ pub enum Error {
     MissingRegistryHome,
     #[error("cannot locate global config: HOME is not set")]
     MissingHome,
-    #[error("cannot locate .zshrc: neither ZDOTDIR nor HOME is set")]
-    MissingShellDirectory,
+    #[error("cannot detect a supported shell from {}, specify one explicitly", .0.display())]
+    UnknownShell(PathBuf),
     #[error("cannot locate Clink profile: set CLINK_PROFILE or LOCALAPPDATA")]
     MissingClinkDirectory,
     #[error("failed to locate PowerShell profile using pwsh: {0}")]
@@ -131,6 +146,7 @@ pub enum FileOperation {
     Read,
     Write,
     Create,
+    Remove,
     Resolve,
     Inspect,
     FreeSpace,
@@ -143,6 +159,7 @@ impl fmt::Display for FileOperation {
             Self::Read => "read",
             Self::Write => "write",
             Self::Create => "create",
+            Self::Remove => "remove",
             Self::Resolve => "resolve",
             Self::Inspect => "inspect",
             Self::FreeSpace => "read free disk space at",

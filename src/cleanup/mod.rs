@@ -1,5 +1,6 @@
 mod filesystem;
 mod free_space;
+mod invocation;
 mod lock;
 mod manual;
 mod process;
@@ -7,7 +8,7 @@ mod registry;
 mod scan;
 mod supervisor;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroU64;
@@ -21,10 +22,12 @@ use supervisor::{Cancellation, Supervisor};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CargoOperation, Error, FileOperation};
+use crate::shim::CargoShim;
 use free_space::{FreeSpaceConfig, FreeSpacePolicy};
+use invocation::{Invocation, Workspace};
 use lock::CleanupLock;
 pub(crate) use manual::{CleanMode, Manual, PathOptions};
-use registry::Project;
+use registry::{Project, Registry};
 pub(crate) use scan::Scan;
 
 const STATE_DIRECTORY_NAME: &str = ".cargo-target-cleaner";
@@ -62,9 +65,8 @@ impl Cleanup {
             return Ok(());
         };
         let cwd = std::env::current_dir().map_err(Error::CurrentDirectory)?;
-        let manifest = invocation.manifest.as_ref().map(|path| cwd.join(path));
-        let start = manifest.as_deref().and_then(Path::parent).unwrap_or(&cwd);
-        let settings = Config::find(start)?;
+        let manifest_dir = invocation.manifest_directory(&cwd);
+        let settings = Config::find(manifest_dir.as_deref().unwrap_or(&cwd))?;
         if settings.min_free.is_none() && settings.max_target.is_none() {
             return Ok(());
         }
@@ -80,7 +82,7 @@ impl Cleanup {
         self.cancellation.check()?;
         let workspace = invocation.workspace(Some(&self.cancellation))?;
         self.cancellation.check()?;
-        let target_override = invocation.target.as_ref().map(|path| cwd.join(path));
+        let target_override = invocation.target_override(&cwd);
         let target = target_override
             .as_deref()
             .unwrap_or(&workspace.target_directory);
@@ -91,7 +93,7 @@ impl Cleanup {
         if let Some(limit) = settings.max_target
             && Self::directory_exceeds(target, limit)?
         {
-            self.clean_current(&workspace, target)?;
+            self.clean_current(&workspace, target, registry.as_ref())?;
         }
         self.cancellation.check()?;
         if let Some(registry) = registry {
@@ -101,10 +103,30 @@ impl Cleanup {
         Ok(())
     }
 
-    fn clean_current(&self, workspace: &Workspace, target: &Path) -> Result<(), Error> {
+    fn clean_current(
+        &self,
+        workspace: &Workspace,
+        target: &Path,
+        registry: Option<&Registry>,
+    ) -> Result<(), Error> {
         if let Some(project) = Project::resolve(&workspace.workspace_root, target)? {
+            if project.contains_cleaner(&CargoShim::cleaner_path()?) {
+                return Ok(());
+            }
             let filesystem = filesystem::FilesystemId::resolve(project.target())?;
-            self.clean_project(&project, filesystem, CleanTarget::Tagged)?;
+            // Local policies never register projects, but existing registrations
+            // still protect nested targets when a nonempty tree is about to go.
+            let existing = if registry.is_none() && !project.is_empty()? {
+                Some(Registry::load_nested(&project)?)
+            } else {
+                None
+            };
+            self.clean_project(
+                &project,
+                filesystem,
+                CleanTarget::Tagged,
+                registry.or(existing.as_ref()),
+            )?;
         }
         Ok(())
     }
@@ -114,23 +136,27 @@ impl Cleanup {
         project: &Project,
         filesystem: filesystem::FilesystemId,
         mode: CleanTarget,
+        automatic_registry: Option<&Registry>,
     ) -> Result<(), Error> {
         self.cancellation.check()?;
         // Never run Cargo from a discovered workspace or pass its manifest.
         // The lock has already established the cleaner's private state directory.
         const MANIFEST: &str = "[workspace]\nresolver = \"2\"\n";
-        let directory = registry::Registry::directory()?;
+        let directory = Registry::directory()?;
         let isolated = tempfile::tempdir_in(&directory)
             .map_err(|source| Error::file(FileOperation::Create, &directory, source))?;
         let manifest = isolated.path().join(Project::MANIFEST_FILE_NAME);
         fs::write(&manifest, MANIFEST)
             .map_err(|source| Error::file(FileOperation::Write, &manifest, source))?;
-        let mut command = Command::new("cargo");
+        let mut command = CargoShim::cargo()?;
         command
             .current_dir(isolated.path())
             .arg(CargoOperation::Clean.argument());
 
         // Recheck the confirmed mode, identity and tag immediately before use.
+        if let Some(registry) = automatic_registry {
+            registry.validate_nested(project, filesystem, &self.cancellation)?;
+        }
         let tag = project.validate_cleanup(filesystem, mode, &self.cancellation)?;
         let cleanup = self.clean(command, project.target(), mode);
         // Registered paths can be symlink destinations, even after a failed clean.
@@ -196,14 +222,22 @@ impl Config {
     // Keep 100 GiB available by default for Cargo builds and other applications.
     const DEFAULT_MIN_FREE_GIB: u64 = 100;
 
-    fn home_path() -> Option<PathBuf> {
+    fn home_directory() -> Option<PathBuf> {
         std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(|home| PathBuf::from(home).join(Self::FILE_NAME))
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub(crate) fn state_directory() -> Result<PathBuf, Error> {
+        Ok(Self::home_directory()
+            .ok_or(Error::MissingHome)?
+            .join(STATE_DIRECTORY_NAME))
     }
 
     pub(crate) fn setup() -> Result<(), Error> {
-        let path = Self::home_path().ok_or(Error::MissingHome)?;
+        let path = Self::home_directory()
+            .ok_or(Error::MissingHome)?
+            .join(Self::FILE_NAME);
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -225,8 +259,24 @@ impl Config {
         }
     }
 
+    fn global_path() -> Result<Option<PathBuf>, Error> {
+        let Some(home) = Self::home_directory() else {
+            return Ok(None);
+        };
+        match home.canonicalize() {
+            Ok(directory) => Ok(Some(directory.join(Self::FILE_NAME))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::file(FileOperation::Resolve, &home, source)),
+        }
+    }
+
     fn find(start: &Path) -> Result<Settings, Error> {
-        let home = Self::home_path();
+        // Walk physical ancestors after Cargo's lexical manifest resolution.
+        // A symlinked home still forms the boundary for project settings.
+        let start = start
+            .canonicalize()
+            .map_err(|source| Error::file(FileOperation::Resolve, start, source))?;
+        let home = Self::global_path()?;
         let mut global = match &home {
             Some(path) => Self::read::<GlobalConfig>(path)?
                 .map(GlobalConfig::into_settings)
@@ -365,136 +415,6 @@ pub(crate) enum PolicyError {
     Zero(Threshold),
     #[error("{0} is too large")]
     TooLarge(Threshold),
-}
-
-#[derive(Default)]
-struct Invocation<'a> {
-    toolchain: Option<&'a OsStr>,
-    manifest: Option<&'a Path>,
-    target: Option<&'a Path>,
-    shared: Vec<&'a OsStr>,
-}
-
-impl<'a> Invocation<'a> {
-    const METADATA_FORMAT: &'static str = "--format-version=1";
-    const CONFIG: &'static str = "--config";
-    const INLINE_CONFIG: &'static str = "--config=";
-
-    fn parse(args: &'a [OsString]) -> Option<Self> {
-        let mut result = Self::default();
-        let mut args = args.iter().peekable();
-        if args
-            .peek()
-            .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"+"))
-        {
-            result.toolchain = args.next().map(OsString::as_os_str);
-        }
-        let mut found_command = false;
-        while let Some(arg) = args.next() {
-            if arg == "--" {
-                break;
-            }
-            if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" {
-                return None;
-            }
-            if arg == "--manifest-path" || arg == "-m" {
-                let value = args.next()?;
-                result.manifest = Some(Path::new(value));
-            } else if arg == "--target-dir" {
-                result.target = Some(Path::new(args.next()?));
-            } else if arg == Self::CONFIG || arg == "-Z" || arg == "--color" {
-                result.shared.push(arg.as_os_str());
-                result.shared.push(args.next()?.as_os_str());
-            } else if arg == "--locked" || arg == "--offline" || arg == "--frozen" {
-                result.shared.push(arg.as_os_str());
-            } else if let Some(text) = arg.to_str() {
-                if let Some(value) = text.strip_prefix("--manifest-path=") {
-                    result.manifest = Some(Path::new(value));
-                } else if let Some(value) = text.strip_prefix("-m") {
-                    result.manifest = Some(Path::new(value.strip_prefix('=').unwrap_or(value)));
-                } else if let Some(value) = text.strip_prefix("--target-dir=") {
-                    result.target = Some(Path::new(value));
-                } else if text.starts_with("-C") {
-                    // Cargo's unstable directory switch changes config resolution.
-                    // Forward it untouched rather than clean the wrong workspace.
-                    return None;
-                } else if text.starts_with(Self::INLINE_CONFIG)
-                    || text.starts_with("--color=")
-                    || text.starts_with("-Z")
-                {
-                    result.shared.push(arg.as_os_str());
-                } else if !found_command {
-                    if matches!(
-                        text,
-                        "build"
-                            | "b"
-                            | "check"
-                            | "c"
-                            | "test"
-                            | "t"
-                            | "run"
-                            | "r"
-                            | "bench"
-                            | "doc"
-                            | "d"
-                            | "clippy"
-                            | "rustc"
-                            | "rustdoc"
-                    ) {
-                        found_command = true;
-                    } else if text != "--quiet"
-                        && text != "--verbose"
-                        && !(text.starts_with('-')
-                            && text
-                                .strip_prefix('-')
-                                .is_some_and(|flags| flags.chars().all(|c| c == 'v' || c == 'q')))
-                    {
-                        return None;
-                    }
-                }
-            } else if !found_command || arg.as_encoded_bytes().starts_with(b"-") {
-                return None;
-            }
-        }
-        found_command.then_some(result)
-    }
-
-    fn workspace(&self, cancellation: Option<&Cancellation>) -> Result<Workspace, Error> {
-        let mut command = Command::new("cargo");
-        if let Some(toolchain) = &self.toolchain {
-            command.arg(toolchain);
-        }
-        command
-            .arg(CargoOperation::Metadata.argument())
-            .args(&self.shared);
-        if let Some(manifest) = &self.manifest {
-            command.arg("--manifest-path").arg(manifest);
-        }
-        command.args(["--no-deps", Self::METADATA_FORMAT]);
-        let output = match cancellation {
-            Some(cancellation) => {
-                ProcessTree::metadata(command, Cleanup::CARGO_TIMEOUT, cancellation)?
-            }
-            // Initial interactive preview runs in the foreground without a worker or lock.
-            None => command.output().map_err(|source| Error::Execute {
-                operation: CargoOperation::Metadata,
-                source,
-            })?,
-        };
-        if !output.status.success() {
-            return Err(Error::MetadataFailed {
-                status: output.status,
-                stderr: output.stderr,
-            });
-        }
-        serde_json::from_slice(&output.stdout).map_err(Error::Metadata)
-    }
-}
-
-#[derive(Deserialize)]
-struct Workspace {
-    workspace_root: PathBuf,
-    target_directory: PathBuf,
 }
 
 #[cfg(test)]

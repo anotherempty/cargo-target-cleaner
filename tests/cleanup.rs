@@ -7,6 +7,7 @@ mod tests {
     use std::process::{Command, Output};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    const ACTIVE_ENV: &str = "CARGO_TARGET_CLEANER_ACTIVE";
     const METADATA_CALL_INDEX: usize = 0;
     const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
     const CLEAN_CALL_INDEX: usize = 1;
@@ -108,6 +109,22 @@ esac
             Ok(fixture)
         }
 
+        fn with_nested_target() -> Result<Self, FixtureError> {
+            let fixture = Self::with_global(REGISTRATION_CONFIG)?;
+            fixture.artifact("target/nested/artifact", OVERSIZED_ARTIFACT_BYTES)?;
+            fs::write(fixture.root.join("target/nested/CACHEDIR.TAG"), CACHE_TAG)?;
+            let output = fixture.run(&["build", "--target-dir", "../../target/nested"])?;
+            assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+            assert!(
+                fixture
+                    .root
+                    .join("home/.cargo-target-cleaner/projects.toml")
+                    .is_file()
+            );
+            fs::remove_file(fixture.root.join("calls"))?;
+            Ok(fixture)
+        }
+
         fn registered_projects(registry: &toml::Value) -> Option<Vec<&toml::Value>> {
             let groups = registry
                 .get("filesystems")?
@@ -129,6 +146,7 @@ esac
             ));
             let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
             command
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--"])
                 .args(args)
                 .current_dir(self.root.join("member/src"))
@@ -710,6 +728,7 @@ esac
             }
             let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"));
             command
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--"])
                 .args(BUILD_ARGS)
                 .args(args)
@@ -789,6 +808,7 @@ esac
         fs::write(&marker, "old artifact").unwrap();
         fixture.global(LOW_DISK_CONFIG).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+            .env_remove(ACTIVE_ENV)
             .args(["exec", "--", "build", "--offline"])
             .current_dir(fixture.root.join("member/src"))
             .env("HOME", fixture.root.join("home"))
@@ -811,6 +831,188 @@ esac
         assert!(fixture.root.join("member/src/main.rs").is_file());
         assert!(String::from_utf8_lossy(&output.stderr).contains("running cargo clean"));
     }
+    #[test]
+    fn positional_arguments_end_cargo_options_for_run_and_compiler_commands() {
+        for args in [
+            &["run", "--bin", "app", "arg", "--target-dir", "../../other"][..],
+            &["r", "arg", "--manifest-path", "elsewhere/Cargo.toml"],
+            &["run", "arg", "--help"],
+            &["rustc", "arg", "--target-dir=elsewhere"],
+            &["rustdoc", "arg", "-vh"],
+        ] {
+            let fixture = Fixture::new(TARGET_LIMIT_CONFIG).unwrap();
+            fixture
+                .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+                .unwrap();
+            let output = fixture.run(args).unwrap();
+            assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+            let calls = fixture.calls().unwrap();
+            assert_eq!(
+                calls.lines().nth(CLEAN_CALL_INDEX).unwrap(),
+                format!(
+                    "clean --target-dir {}",
+                    fixture.root.join("target").display()
+                ),
+                "{args:?}"
+            );
+            assert_eq!(calls.lines().last().unwrap(), args.join(" "));
+        }
+    }
+
+    #[test]
+    fn test_filter_still_allows_cargo_options_before_test_arguments() {
+        let fixture = Fixture::new(TARGET_LIMIT_CONFIG).unwrap();
+        fixture
+            .artifact("other/artifact", OVERSIZED_ARTIFACT_BYTES)
+            .unwrap();
+        fs::write(fixture.root.join("other/CACHEDIR.TAG"), CACHE_TAG).unwrap();
+        let args = [
+            "test",
+            "filter",
+            "--target-dir",
+            "../../other",
+            "--",
+            "--help",
+        ];
+        let output = fixture.run(&args).unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        let calls = fixture.calls().unwrap();
+        assert_eq!(
+            calls.lines().nth(CLEAN_CALL_INDEX).unwrap(),
+            format!(
+                "clean --target-dir {}",
+                fixture.root.join("other").display()
+            )
+        );
+        assert_eq!(calls.lines().last().unwrap(), args.join(" "));
+    }
+
+    #[test]
+    fn grouped_short_flags_resolve_manifest_and_keep_config_order() {
+        for manifest in [
+            &["-vm", "../../Cargo.toml"][..],
+            &["-vm../../Cargo.toml"],
+            &["-vm=../../Cargo.toml"],
+        ] {
+            let fixture = Fixture::new(TARGET_LIMIT_CONFIG).unwrap();
+            fs::write(fixture.root.join("member/.cargo-target-cleaner.toml"), "").unwrap();
+            fixture
+                .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+                .unwrap();
+            let mut args = vec![
+                "--config",
+                "net.offline=false",
+                "b",
+                "--config=net.offline=true",
+            ];
+            args.extend_from_slice(manifest);
+            let output = fixture.run(&args).unwrap();
+            assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+            let calls = fixture.calls().unwrap();
+            assert!(calls.starts_with("metadata --config net.offline=false --config net.offline=true --manifest-path ../../Cargo.toml "), "{calls}");
+            assert_eq!(calls.lines().count(), CLEAN_AND_FORWARD_CALLS);
+            assert_eq!(calls.lines().last().unwrap(), args.join(" "));
+        }
+    }
+
+    #[test]
+    fn relative_manifest_does_not_inherit_the_callers_project_config() {
+        let fixture = Fixture::new("").unwrap();
+        fs::write(
+            fixture.root.join("member/src/.cargo-target-cleaner.toml"),
+            TARGET_LIMIT_CONFIG,
+        )
+        .unwrap();
+        fs::create_dir(fixture.root.join("member/other")).unwrap();
+        fs::write(
+            fixture.root.join("member/other/Cargo.toml"),
+            "[workspace]\n",
+        )
+        .unwrap();
+        fixture
+            .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+            .unwrap();
+        let args = ["build", "-m", "../other/Cargo.toml"];
+        let output = fixture.run(&args).unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        assert_eq!(fixture.calls().unwrap(), format!("{}\n", args.join(" ")));
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn manifest_parent_components_are_collapsed_before_following_symlinks() {
+        let fixture = Fixture::new("").unwrap();
+        let cwd = fixture.root.join("member/src");
+        let external = fixture.root.join("external");
+        fs::create_dir_all(external.join("sub/dir")).unwrap();
+        std::os::unix::fs::symlink(external.join("sub/dir"), cwd.join("alias")).unwrap();
+        fs::write(
+            external.join(".cargo-target-cleaner.toml"),
+            TARGET_LIMIT_CONFIG,
+        )
+        .unwrap();
+        fs::write(cwd.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(cwd.join(".cargo-target-cleaner.toml"), "").unwrap();
+        fixture
+            .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+            .unwrap();
+
+        let args = ["build", "-m", "alias/../Cargo.toml"];
+        let output = fixture.run(&args).unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        assert_eq!(fixture.calls().unwrap(), format!("{}\n", args.join(" ")));
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn symlinked_home_is_the_boundary_for_manifest_config_lookup() {
+        let fixture = Fixture::new(LOCAL_FREE_SPACE).unwrap();
+        let home = fixture.root.join("home-link");
+        std::os::unix::fs::symlink(&fixture.root, &home).unwrap();
+        let output = fixture
+            .command(&["build", "-m", "../../Cargo.toml"])
+            .unwrap()
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        assert_eq!(
+            fixture.calls().unwrap().lines().count(),
+            CLEAN_AND_FORWARD_CALLS
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("unknown field"));
+    }
+
+    #[test]
+    fn grouped_help_and_unrecognized_or_incomplete_options_never_trigger_cleanup() {
+        for args in [
+            &["build", "-vh"][..],
+            &["--", "build"],
+            &["build", "-Zhelp"],
+            &["clippy", "--", "--help"],
+            &["b", "-rh"],
+            &["build", "--bogus"],
+            &["run", "--bogus"],
+            &["check", "-vC", ".."],
+            &["test", "--jobs"],
+            &["test", "--doc", "--no-run"],
+            &["build", "-j0"],
+            &["build", "--message-format=bogus"],
+            &["build", "--target-dir", "a", "--target-dir", "b"],
+            &["build", "unexpected"],
+            &["build", "--color", "invalid"],
+        ] {
+            let fixture = Fixture::new(TARGET_LIMIT_CONFIG).unwrap();
+            fixture
+                .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+                .unwrap();
+            let output = fixture.run(args).unwrap();
+            assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+            assert_eq!(fixture.calls().unwrap(), format!("{}\n", args.join(" ")));
+            assert!(output.stderr.is_empty());
+        }
+    }
+
     #[test]
     fn attached_manifest_selects_configuration_and_program_arguments_are_ignored() {
         let fixture = Fixture::new(TARGET_LIMIT_CONFIG).unwrap();
@@ -851,6 +1053,74 @@ esac
                 .ends_with("-- --help --target-dir unrelated")
         );
     }
+    #[test]
+    fn valid_nested_target_does_not_block_cleaning_a_larger_parent() {
+        let fixture = Fixture::with_nested_target().unwrap();
+        fixture.global(LOW_DISK_CONFIG).unwrap();
+        let output = fixture.run(&["build"]).unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        let calls = fixture.calls().unwrap();
+        assert_eq!(
+            calls.lines().nth(CLEAN_CALL_INDEX).unwrap(),
+            format!(
+                "clean --target-dir {}",
+                fixture.root.join("target").display()
+            )
+        );
+    }
+
+    #[test]
+    fn automatic_selection_skips_parent_of_invalid_target_and_chooses_another() {
+        let fixture = Fixture::with_nested_target().unwrap();
+        fs::create_dir(fixture.root.join("other")).unwrap();
+        fs::write(fixture.root.join("other/CACHEDIR.TAG"), CACHE_TAG).unwrap();
+        fixture
+            .run(&["build", "--target-dir", "../../other"])
+            .unwrap();
+        fs::remove_file(fixture.root.join("calls")).unwrap();
+        fs::write(fixture.root.join("target/nested/CACHEDIR.TAG"), "invalid").unwrap();
+        fixture.global(LOW_DISK_CONFIG).unwrap();
+        let output = fixture.run(&["build"]).unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        assert_eq!(
+            fixture
+                .calls()
+                .unwrap()
+                .lines()
+                .nth(CLEAN_CALL_INDEX)
+                .unwrap(),
+            format!(
+                "clean --target-dir {}",
+                fixture.root.join("other").display()
+            )
+        );
+    }
+
+    #[test]
+    fn automatic_policies_protect_registered_children_without_tags() {
+        for (global, project) in [
+            (LOW_DISK_CONFIG, ""),
+            (LOW_DISK_CONFIG, TARGET_LIMIT_CONFIG),
+            (LOCAL_FREE_SPACE, ""),
+            ("", TARGET_LIMIT_CONFIG),
+        ] {
+            let fixture = Fixture::with_nested_target().unwrap();
+            fs::remove_file(fixture.root.join("target/nested/CACHEDIR.TAG")).unwrap();
+            fixture.global(global).unwrap();
+            fs::write(fixture.root.join(".cargo-target-cleaner.toml"), project).unwrap();
+            let output = fixture
+                .command(&["build"])
+                .unwrap()
+                .env("CLEANER_REMOVE_TARGET", fixture.root.join("target"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+            assert!(fixture.root.join("target/nested/artifact").exists());
+            assert!(!fixture.calls().unwrap().contains("clean "));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("CACHEDIR.TAG"));
+        }
+    }
+
     #[test]
     fn automatic_selection_skips_untagged_and_invalid_larger_targets() {
         let old = Fixture::with_global(REGISTRATION_CONFIG).unwrap();
@@ -1292,6 +1562,7 @@ esac
             })
             .unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--", "build", "--offline"])
                 .current_dir(&fixture.root)
                 .env("HOME", old.root.join("home"))
@@ -1364,6 +1635,7 @@ esac
                 &selected
             };
             let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
+                .env_remove(ACTIVE_ENV)
                 .args(["exec", "--", "build", "--offline"])
                 .current_dir(&building.root)
                 .env("HOME", selected.root.join("home"))

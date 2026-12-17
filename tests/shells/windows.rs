@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const FORWARDED_EXIT_CODE: i32 = 37;
+const CLEANER_EXE: &str = "cargo-target-cleaner.exe";
 
 #[derive(Debug, thiserror::Error)]
 enum FixtureError {
@@ -48,7 +49,7 @@ impl Fixture {
         fs::copy(root.join("cargo.exe"), root.join("pwsh.exe"))?;
         fs::copy(
             env!("CARGO_BIN_EXE_cargo-target-cleaner"),
-            root.join("cargo-target-cleaner.exe"),
+            root.join(CLEANER_EXE),
         )?;
         Ok(Self {
             directory,
@@ -75,8 +76,10 @@ impl Fixture {
     }
 
     fn configure(&self, action: &str, shell: &str) -> Result<(), FixtureError> {
+        // The shim hard link must share a volume with the cleaner, even when
+        // Cargo's build directory and the temporary home are on different drives.
         let output = self
-            .command(env!("CARGO_BIN_EXE_cargo-target-cleaner"))?
+            .command(self.directory.path().join(CLEANER_EXE))?
             .args([action, shell])
             .output()?;
         assert!(output.status.success(), "{output:?}");
@@ -133,9 +136,11 @@ fn powershell_lifecycle_arguments_status_and_stdin() {
         fixture.configure(action, "powershell").unwrap();
         assert_eq!(fs::read_to_string(&profile).unwrap(), original);
         assert!(
-            fs::read(fixture.directory.path().join("cargo-target-cleaner.ps1"))
-                .unwrap()
-                .is_empty()
+            !fixture
+                .directory
+                .path()
+                .join(".cargo-target-cleaner/bin/cargo.exe")
+                .exists()
         );
     }
 }
@@ -180,11 +185,39 @@ fn cmd_clink_configuration_is_repeatable_and_preserves_user_content() {
     fixture.configure("init", "cmd").unwrap();
     let installed = fs::read_to_string(&config).unwrap();
     assert!(installed.starts_with(original));
-    assert!(installed.contains("os.setalias('cargo', 'cargo-target-cleaner exec -- $*')"));
+    assert!(installed.contains("os.setenv(\"PATH\""));
     fixture.configure("init", "cmd").unwrap();
     assert_eq!(fs::read_to_string(&config).unwrap(), installed);
     for action in ["uninstall", "uninstall"] {
         fixture.configure(action, "cmd").unwrap();
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+}
+
+#[test]
+fn replacing_cleaner_executable_refreshes_the_windows_hard_link() {
+    let home = tempfile::tempdir().unwrap();
+    let cleaner = home.path().join(CLEANER_EXE);
+    let shim = home.path().join(".cargo-target-cleaner/bin/cargo.exe");
+    for action in ["init", "init", "uninstall"] {
+        if cleaner.exists() {
+            fs::remove_file(&cleaner).unwrap();
+        }
+        fs::copy(env!("CARGO_BIN_EXE_cargo-target-cleaner"), &cleaner).unwrap();
+        if shim.exists() {
+            assert!(!same_file::is_same_file(&cleaner, &shim).unwrap());
+        }
+        let output = Command::new(&cleaner)
+            .args([action, "nu"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if action == "init" {
+            assert!(same_file::is_same_file(&cleaner, &shim).unwrap());
+        } else {
+            assert!(!shim.exists());
+        }
     }
 }

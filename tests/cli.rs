@@ -1,3 +1,7 @@
+#[cfg(all(unix, test))]
+#[path = "cli/shim.rs"]
+mod shim;
+
 use std::process::Command;
 
 const USAGE_ERROR_EXIT_CODE: i32 = 2;
@@ -34,7 +38,6 @@ fn clap_handles_help_version_and_invalid_commands() {
     }
     for args in [
         vec!["unknown"],
-        vec!["init"],
         vec!["uninstall", "unsupported"],
         vec!["exec", "build"],
     ] {
@@ -98,10 +101,11 @@ mod zsh {
                 .expect("run init");
             assert!(output.status.success(), "{:?}", output);
         }
-        assert_eq!(
-            fs::read_to_string(rc).expect("read config"),
-            "# keep me\nexport KEEP=yes\ncargo() {\n    command cargo-target-cleaner exec -- \"$@\"\n}\n"
-        );
+        let installed = fs::read_to_string(rc).unwrap();
+        assert!(installed.starts_with("# keep me\nexport KEEP=yes\n"));
+        assert_eq!(installed.matches("export PATH=").count(), 1);
+        assert!(installed.contains("$HOME/.cargo-target-cleaner/bin"));
+        assert!(fixture.0.join(".cargo-target-cleaner/bin/cargo").is_file());
     }
 
     #[test]
@@ -132,7 +136,7 @@ mod zsh {
     }
 
     #[test]
-    fn init_rejects_global_config_directory_before_installing_shell_function() {
+    fn init_rejects_global_config_directory_before_installing_shim() {
         let fixture = Fixture::new().unwrap();
         fs::create_dir(fixture.0.join(".cargo-target-cleaner.toml")).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-target-cleaner"))
@@ -166,6 +170,8 @@ mod zsh {
             .expect("run init");
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("failed to read"));
+        assert!(!fixture.0.join(".zshenv").exists());
+        assert!(!fixture.0.join(".cargo-target-cleaner/bin/cargo").exists());
     }
 
     #[test]

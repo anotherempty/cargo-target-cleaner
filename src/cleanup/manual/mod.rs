@@ -314,7 +314,7 @@ impl Manual {
                 }
             }
         }
-        cleanup.clean_project(&target.project, target.filesystem, target.mode)
+        cleanup.clean_project(&target.project, target.filesystem, target.mode, None)
     }
 
     pub(crate) fn worker() -> Result<ExitCode, Error> {
