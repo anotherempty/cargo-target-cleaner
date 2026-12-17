@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const FORWARDED_EXIT_CODE: i32 = 37;
+const CLEANER_EXE: &str = "cargo-target-cleaner.exe";
 
 #[derive(Debug, thiserror::Error)]
 enum FixtureError {
@@ -48,7 +49,7 @@ impl Fixture {
         fs::copy(root.join("cargo.exe"), root.join("pwsh.exe"))?;
         fs::copy(
             env!("CARGO_BIN_EXE_cargo-target-cleaner"),
-            root.join("cargo-target-cleaner.exe"),
+            root.join(CLEANER_EXE),
         )?;
         Ok(Self {
             directory,
@@ -75,8 +76,10 @@ impl Fixture {
     }
 
     fn configure(&self, action: &str, shell: &str) -> Result<(), FixtureError> {
+        // The shim hard link must share a volume with the cleaner, even when
+        // Cargo's build directory and the temporary home are on different drives.
         let output = self
-            .command(env!("CARGO_BIN_EXE_cargo-target-cleaner"))?
+            .command(self.directory.path().join(CLEANER_EXE))?
             .args([action, shell])
             .output()?;
         assert!(output.status.success(), "{output:?}");
@@ -194,7 +197,7 @@ fn cmd_clink_configuration_is_repeatable_and_preserves_user_content() {
 #[test]
 fn replacing_cleaner_executable_refreshes_the_windows_hard_link() {
     let home = tempfile::tempdir().unwrap();
-    let cleaner = home.path().join("cargo-target-cleaner.exe");
+    let cleaner = home.path().join(CLEANER_EXE);
     let shim = home.path().join(".cargo-target-cleaner/bin/cargo.exe");
     for action in ["init", "init", "uninstall"] {
         if cleaner.exists() {
