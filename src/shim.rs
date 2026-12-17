@@ -48,6 +48,12 @@ impl CargoShim {
         Ok(crate::cleanup::Config::state_directory()?.join("bin"))
     }
 
+    pub(crate) fn cleaner_path() -> Result<PathBuf, Error> {
+        env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(Error::CurrentExecutable)
+    }
+
     // Keep proxy names intact. Resolving a rustup or mise symlink would change
     // which tool the proxy dispatches to. Anchor relative entries before clean
     // changes the working directory to the isolated workspace.

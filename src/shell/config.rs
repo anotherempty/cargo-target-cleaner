@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use super::ShellKind;
 use super::installation::Installation;
-use super::migration::PreviousWrapper;
 use crate::cleanup::Config;
 use crate::error::{Error, FileOperation};
 
@@ -65,16 +64,12 @@ impl ShellConfig {
         let mut edits = Vec::new();
         for path in paths {
             let mut contents = Self::read(path)?;
-            let migrated = Self::remove_block(&mut contents, PreviousWrapper::script(shell));
-            let installed = Self::find_block(&contents, shell.script()).is_some();
-            if !installed {
+            if Self::find_block(&contents, shell.script()).is_none() {
                 if !contents.is_empty() && !contents.ends_with('\n') {
                     contents.push('\n');
                 }
                 contents.push_str(shell.script());
-            }
-            if migrated || !installed {
-                edits.push((path, contents, migrated));
+                edits.push((path, contents));
             }
         }
         Installation::locate()?.install()?;
@@ -85,15 +80,12 @@ impl ShellConfig {
             .or_default()
             .extend(paths.iter().cloned());
         self.save()?;
-        for (path, contents, migrated) in edits {
+        for (path, contents) in edits {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|source| Error::file(FileOperation::Create, parent, source))?;
             }
             Self::write(path, &contents)?;
-            if migrated && shell == ShellKind::PowerShell {
-                PreviousWrapper::remove_powershell_helper(path, &contents)?;
-            }
         }
         Ok(())
     }
@@ -105,7 +97,9 @@ impl ShellConfig {
             if shell.is_none_or(|selected| selected == kind) {
                 for path in paths {
                     let mut contents = Self::read(path)?;
-                    if Self::remove_block(&mut contents, kind.script()) {
+                    if Self::remove_block(&mut contents, kind.script())
+                        && (shell.is_none() || !self.shared_profile(kind, path)?)
+                    {
                         Self::write(path, &contents)?;
                     }
                 }
@@ -117,6 +111,25 @@ impl ShellConfig {
             installation.remove()?;
         }
         self.save()
+    }
+
+    fn shared_profile(&self, shell: ShellKind, path: &Path) -> Result<bool, Error> {
+        for (&other, paths) in &self.profiles {
+            if other == shell || other.script() != shell.script() {
+                continue;
+            }
+            for candidate in paths {
+                match same_file::is_same_file(path, candidate) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(Error::file(FileOperation::Inspect, candidate, source));
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     // Match whole lines, keeping comments, customized commands and surrounding

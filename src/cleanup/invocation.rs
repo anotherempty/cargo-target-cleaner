@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use clap::{Arg, ArgAction, Args, ColorChoice, FromArgMatches, ValueEnum, arg, value_parser};
@@ -87,10 +87,20 @@ impl<'a> Invocation<'a> {
     }
 
     pub(super) fn manifest_directory(&self, cwd: &Path) -> Option<PathBuf> {
-        self.manifest
-            .as_deref()
-            .and_then(Path::parent)
-            .map(|path| cwd.join(path))
+        // Cargo collapses parent components before the filesystem follows
+        // symlinks. Keep the original argument intact for metadata and Cargo.
+        let parent = self.manifest.as_deref()?.parent()?;
+        let mut directory = PathBuf::new();
+        for component in cwd.join(parent).components() {
+            match component {
+                Component::ParentDir => {
+                    directory.pop();
+                }
+                Component::CurDir => {}
+                other => directory.push(other),
+            }
+        }
+        Some(directory)
     }
 
     pub(super) fn target_override(&self, cwd: &Path) -> Option<PathBuf> {

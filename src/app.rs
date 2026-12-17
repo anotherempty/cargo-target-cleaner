@@ -86,6 +86,9 @@ impl App {
     }
 
     fn forward(args: &[OsString]) -> Result<ExitCode, Error> {
+        // Resolve the shim's identity while its executable is still in place.
+        let mut command = CargoShim::cargo()?;
+        command.args(args);
         if !CargoShim::active()
             && let Err(error) = crate::cleanup::Cleanup::before_command(args)
         {
@@ -93,8 +96,6 @@ impl App {
                 "cargo-target-cleaner: {error}; continuing with requested Cargo command"
             );
         }
-        let mut command = CargoShim::cargo()?;
-        command.args(args);
 
         // Replacing this process preserves Cargo's signals, status and streams.
         #[cfg(unix)]
@@ -121,7 +122,7 @@ enum CliCommand {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
-    /// Install the Cargo shim and replace the selected shell's previous generated wrapper.
+    /// Install the Cargo shim and configure the selected shell's PATH.
     /// Defaults to the login shell.
     Init {
         #[arg(value_enum)]

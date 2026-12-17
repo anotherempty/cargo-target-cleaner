@@ -12,6 +12,7 @@ use super::lock::CleanupLock;
 use super::supervisor::Cancellation;
 
 use crate::error::{Error, FileOperation};
+use crate::shim::CargoShim;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -204,9 +205,13 @@ impl Registry {
             projects = projects.len(),
             "cargo-target-cleaner: scanning registered targets for the largest"
         );
+        let cleaner = CargoShim::cleaner_path()?;
         let mut largest = None;
         for project in projects {
             cancellation.check()?;
+            if project.contains_cleaner(&cleaner) {
+                continue;
+            }
             let size = match self
                 .validate_nested(project, filesystem, cancellation)
                 .and_then(|()| project.automatic_size(filesystem))
@@ -500,6 +505,14 @@ impl Project {
 
     pub(super) fn target(&self) -> &Path {
         &self.target
+    }
+
+    pub(super) fn contains_cleaner(&self, cleaner: &Path) -> bool {
+        if cleaner.starts_with(&self.target) {
+            tracing::warn!(target = %self.target.display(), "cargo-target-cleaner: skipping automatic cleanup of the target containing the running cleaner");
+            return true;
+        }
+        false
     }
 
     fn is_nested_in(&self, parent: &Self) -> bool {

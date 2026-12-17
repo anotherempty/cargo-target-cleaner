@@ -34,6 +34,7 @@ windows-sys = { version = "0.61", features = [
 clap.workspace = true
 console.workspace = true
 fs2.workspace = true
+same-file.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -47,7 +48,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-same-file.workspace = true
 
 [lints.clippy]
 unwrap_used = "deny"

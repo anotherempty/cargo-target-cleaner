@@ -30,12 +30,6 @@ Setup installs a `cargo` executable in `~/.cargo-target-cleaner/bin`, adds that
 directory to the front of your shell's `PATH` and creates the global cleanup
 config if missing. It leaves the original Cargo installation in place.
 
-If you used the previous shell integration, run `init` once for each shell
-you configured. It removes the generated Cargo function or alias and installs
-the PATH setup in the same step. It preserves customized wrappers and removes
-the old PowerShell helper only when the generated script is unchanged and
-the profile no longer references it.
-
 Start a new session. In Bash or Zsh, `command -v cargo` should show the shim.
 If an alias, shell function or toolchain manager takes precedence, remove the
 conflict or prepend the shim directory after the toolchain manager starts.
@@ -90,8 +84,9 @@ Clink updates interactive Cmd sessions. Batch jobs can inherit that environment.
 Run `cargo-target-cleaner uninstall` to remove all configured PATH entries
 and the shim, then start a new session. To remove one shell's setup, pass
 its name, for example `cargo-target-cleaner uninstall bash`. The shim remains
-until the last shell is removed. Setup records the edited file paths in
-`~/.cargo-target-cleaner/shells.json`. Setup and uninstall share a lock at
+until the last shell is removed. If Bash and Zsh share a profile, the PATH
+block stays until both shells are removed. Setup records the edited file paths
+in `~/.cargo-target-cleaner/shells.json`. Setup and uninstall share a lock at
 `~/.cargo-target-cleaner/setup.lock`. Uninstall keeps the cleaner binary,
 cleanup configuration and project registry.
 
@@ -133,9 +128,10 @@ verbose = true
 ```
 
 The cleaner searches upward from the current directory or, when you specify a
-manifest, from its resolved directory. The nearest project configuration sets
-the size limit. An empty file disables size-based cleanup. `verbose` inherits
-the global setting when omitted.
+manifest, from its resolved directory. Like Cargo, the cleaner resolves `..`
+in the manifest path before following symlinks. The nearest project configuration
+sets the size limit. An empty file disables size-based cleanup. `verbose`
+inherits the global setting when omitted.
 `[free_space]` is global-only and cannot be set or disabled by a project config.
 
 ## Manual cleanup
@@ -245,7 +241,8 @@ cleanup is enabled.**
    and saved atomically. Inaccessible registered projects are skipped with a warning
    and retained for a later attempt. Failed cleanup leaves the registry unchanged.
 3. The free-space policy runs first, then the target-size policy. Each policy cleans
-   at most one target directory. Automatic cleanup requires a regular
+   at most one target directory. Automatic cleanup skips any target containing
+   the running cleaner executable. Other targets require a regular
    `CACHEDIR.TAG` of at most 4 KiB with a valid signature. The cleaner skips targets
    without a valid tag when choosing the largest target and verifies the tag again
    before cleaning. Registered targets nested inside the selected directory

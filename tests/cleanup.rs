@@ -940,6 +940,31 @@ esac
     }
 
     #[test]
+    fn manifest_parent_components_are_collapsed_before_following_symlinks() {
+        let fixture = Fixture::new("").unwrap();
+        let cwd = fixture.root.join("member/src");
+        let external = fixture.root.join("external");
+        fs::create_dir_all(external.join("sub/dir")).unwrap();
+        std::os::unix::fs::symlink(external.join("sub/dir"), cwd.join("alias")).unwrap();
+        fs::write(
+            external.join(".cargo-target-cleaner.toml"),
+            TARGET_LIMIT_CONFIG,
+        )
+        .unwrap();
+        fs::write(cwd.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(cwd.join(".cargo-target-cleaner.toml"), "").unwrap();
+        fixture
+            .artifact("target/artifact", OVERSIZED_ARTIFACT_BYTES)
+            .unwrap();
+
+        let args = ["build", "-m", "alias/../Cargo.toml"];
+        let output = fixture.run(&args).unwrap();
+        assert_eq!(output.status.code(), Some(FORWARDED_EXIT_CODE));
+        assert_eq!(fixture.calls().unwrap(), format!("{}\n", args.join(" ")));
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
     fn symlinked_home_is_the_boundary_for_manifest_config_lookup() {
         let fixture = Fixture::new(LOCAL_FREE_SPACE).unwrap();
         let home = fixture.root.join("home-link");

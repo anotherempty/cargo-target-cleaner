@@ -110,6 +110,9 @@ impl Cleanup {
         registry: Option<&Registry>,
     ) -> Result<(), Error> {
         if let Some(project) = Project::resolve(&workspace.workspace_root, target)? {
+            if project.contains_cleaner(&CargoShim::cleaner_path()?) {
+                return Ok(());
+            }
             let filesystem = filesystem::FilesystemId::resolve(project.target())?;
             // Local policies never register projects, but existing registrations
             // still protect nested targets when a nonempty tree is about to go.
@@ -268,8 +271,8 @@ impl Config {
     }
 
     fn find(start: &Path) -> Result<Settings, Error> {
-        // Walk physical ancestors so '..' cannot introduce the caller's config
-        // and a symlinked home remains the boundary for project settings.
+        // Walk physical ancestors after Cargo's lexical manifest resolution.
+        // A symlinked home still forms the boundary for project settings.
         let start = start
             .canonicalize()
             .map_err(|source| Error::file(FileOperation::Resolve, start, source))?;
